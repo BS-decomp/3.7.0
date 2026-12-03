@@ -1,6 +1,6 @@
-Block Strike
-com.rexetstudio.blockstrike
-3.7.0
-610
+vlalStrike
+com.byvlal.vlalstrike
+0.0.1
+1
 True
 False

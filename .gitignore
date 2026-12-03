@@ -34,6 +34,20 @@ build/
 *.apk
 *.aab
 
+# Build logs, editor crash dumps and temporary scripts left by local runs
+*.log
+*.exit
+*.pyc
+*.stackdump
+client/crash-*.dmp
+
+# Packed releases (archives made from build/)
+*.zip
+*.tar
+*.tar.gz
+*.tar.xz
+*.7z
+
 # Compiled Java classes (source lives in java/com)
 java/classes/
 *.class
