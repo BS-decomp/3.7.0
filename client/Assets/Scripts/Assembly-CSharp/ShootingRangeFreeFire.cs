@@ -18,6 +18,7 @@ public class ShootingRangeFreeFire : MonoBehaviour
 
 	private void Start()
 	{
+		Debug.Log("[RangeFreeFire] targets=" + Targets.Count + " max=" + MaxTargets);
 		for (int i = 0; i < Targets.Count; i++)
 		{
 			DeactiveTarget.Add(Targets[i]);
@@ -34,7 +35,8 @@ public class ShootingRangeFreeFire : MonoBehaviour
 		Activated = !Activated;
 		if (Activated)
 		{
-			for (int i = 0; i < MaxTargets; i++)
+			int count = Mathf.Min(MaxTargets, DeactiveTarget.Count);
+			for (int i = 0; i < count; i++)
 			{
 				ShootingRangeTarget shootingRangeTarget = DeactiveTarget[Random.Range(0, DeactiveTarget.Count)];
 				shootingRangeTarget.SetActive(true);
@@ -56,6 +58,11 @@ public class ShootingRangeFreeFire : MonoBehaviour
 
 	public void DeadTarget(ShootingRangeTarget target)
 	{
+		if (DeactiveTarget.Count == 0)
+		{
+			Debug.LogWarning("[RangeFreeFire] no deactive targets");
+			return;
+		}
 		ShootingRangeTarget shootingRangeTarget = DeactiveTarget[Random.Range(0, DeactiveTarget.Count)];
 		shootingRangeTarget.SetActive(true);
 		DeactiveTarget.Remove(shootingRangeTarget);

@@ -18,13 +18,9 @@ public class Logo : MonoBehaviour
 			AndroidNativeFunctions.ShowAlert("Files corrupted, please reinstall the game.", "Block Strike", "OK", string.Empty, string.Empty, OnClick);
 			return;
 		}
-		if (AndroidNativeFunctions.GetAppInfo().packageName != VersionManager.bundleIdentifier || AndroidNativeFunctions.GetSignature() != "669FC0E7" || AndroidNativeFunctions.isInstalledApp(AesEncryptor.DecryptString("u27FJJeKE80w5vLMYG8CU1ny+gumK4UejwQ5cluiaKhLYmE7FaTxCklDgeX2p+GH")) || CryptoPrefs.HasKey("Test"))
-		{
-			CryptoPrefs.SetBool("Test", true);
-			return;
-		}
-		PlayGameServices.authenticate();
-		AndroidNativeFunctions.ImmersiveMode();
+		// test build: package/signature anti-tamper check disabled
+		try { PlayGameServices.authenticate(); } catch (System.Exception e) { Debug.LogWarning(e); }
+		try { AndroidNativeFunctions.ImmersiveMode(); } catch (System.Exception e) { Debug.LogWarning(e); }
 		isLoadMenu = PlayerPrefs.HasKey("Tutorial");
 		Screen.sleepTimeout = -1;
 		Utils.SetActiveConsole(Settings.Console);

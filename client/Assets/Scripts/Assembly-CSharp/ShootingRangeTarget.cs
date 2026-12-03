@@ -120,10 +120,12 @@ public class ShootingRangeTarget : MonoBehaviour
 
 	public void Damage(DamageInfo damageInfo)
 	{
+		Debug.Log("[RangeTarget] " + base.name + " damage=" + damageInfo.Damage + " hp=" + (int)Health + " active=" + Activated);
 		if (Activated)
 		{
 			Health = (int)Health - damageInfo.Damage;
 			Health = Mathf.Max(Health, 0);
+			Debug.Log("[RangeTarget] " + base.name + " hp_after=" + (int)Health);
 			if ((int)Health == 0)
 			{
 				DeadCallback.Invoke();

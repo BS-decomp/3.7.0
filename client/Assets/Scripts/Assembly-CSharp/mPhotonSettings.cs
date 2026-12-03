@@ -240,18 +240,31 @@ public class mPhotonSettings : MonoBehaviour
 
 	public void OnCreateServerOffline(string scene)
 	{
+		StartCoroutine(CreateOfflineRoom(scene));
+	}
+
+	private System.Collections.IEnumerator CreateOfflineRoom(string scene)
+	{
 		if (!AccountManager.isConnect)
 		{
 			UIToast.Show(Localization.Get("Connection account"));
-			return;
+			yield break;
 		}
-		if (PhotonNetwork.connected)
+		Debug.Log("[Offline] start scene=" + scene + " connected=" + PhotonNetwork.connected + " offline=" + PhotonNetwork.offlineMode + " room=" + ((PhotonNetwork.room == null) ? "null" : PhotonNetwork.room.name));
+		if (PhotonNetwork.connected || PhotonNetwork.offlineMode)
 		{
 			PhotonNetwork.Disconnect();
+			yield return new WaitForSeconds(0.5f);
 		}
-		SelectMap = scene;
+		if (PhotonNetwork.offlineMode)
+		{
+			PhotonNetwork.offlineMode = false;
+			yield return null;
+		}
 		PhotonNetwork.offlineMode = true;
-		PhotonNetwork.CreateRoom(scene);
+		SelectMap = scene;
+		bool flag = PhotonNetwork.CreateRoom(scene);
+		Debug.Log("[Offline] create scene=" + scene + " ok=" + flag + " offline=" + PhotonNetwork.offlineMode + " room=" + ((PhotonNetwork.room == null) ? "null" : PhotonNetwork.room.name));
 	}
 
 	public static void OnJoinServer(RoomInfo room)

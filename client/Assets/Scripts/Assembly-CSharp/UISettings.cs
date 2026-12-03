@@ -8,7 +8,7 @@ public class UISettings : MonoBehaviour
 
 	public UILabel MaxFPSLabel;
 
-	private int[] MaxFPSRates = new int[4] { 30, 40, 50, 60 };
+	private int[] MaxFPSRates = new int[4] { 30, 60, 90, 120 };
 
 	private int SelectMaxFPS = 3;
 

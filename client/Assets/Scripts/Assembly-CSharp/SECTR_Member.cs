@@ -69,7 +69,7 @@ public class SECTR_Member : MonoBehaviour
 				lightHash = (this.light ? this.light.GetInstanceID() : 0);
 				terrainHash = (this.terrain ? this.terrain.GetInstanceID() : 0);
 				bool flag = LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional;
-				shadowLight = (bool)this.light && light.shadows != LightShadows.None && (!light.alreadyLightmapped || flag);
+				shadowLight = (bool)this.light && light.shadows != LightShadows.None && (!light.bakingOutput.isBaked || flag);
 				rendererCastsShadows = (bool)this.renderer && renderer.castShadows && (renderer.lightmapIndex == -1 || flag);
 				terrainCastsShadows = (bool)this.terrain && terrain.castShadows && (terrain.lightmapIndex == -1 || flag);
 				if (dirShadowCaster)
@@ -714,7 +714,7 @@ public class SECTR_Member : MonoBehaviour
 		{
 			terrain = ((!(value != null)) ? childTransform.GetComponent<Terrain>() : value.terrain);
 		}
-		if (bakedOnlyLights != null && (bool)light && light.alreadyLightmapped && LightmapSettings.lightmaps.Length > 0 && bakedOnlyTable != null && bakedOnlyTable.ContainsKey(light))
+		if (bakedOnlyLights != null && (bool)light && light.bakingOutput.isBaked && LightmapSettings.lightmaps.Length > 0 && bakedOnlyTable != null && bakedOnlyTable.ContainsKey(light))
 		{
 			light = null;
 		}
@@ -732,7 +732,7 @@ public class SECTR_Member : MonoBehaviour
 			if (isSector)
 			{
 				Type type = renderer.GetType();
-				if (type == typeof(ParticleSystemRenderer) || type == typeof(ParticleRenderer))
+				if (type == typeof(ParticleSystemRenderer))
 				{
 					flag = false;
 				}

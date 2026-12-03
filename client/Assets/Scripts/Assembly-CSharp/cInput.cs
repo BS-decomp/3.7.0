@@ -2505,7 +2505,7 @@ public class cInput : MonoBehaviour
 				{
 					continue;
 				}
-				if (Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer || Application.platform == RuntimePlatform.OSXWebPlayer)
+				if (Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer)
 				{
 					if (n == 5 || n == 6)
 					{

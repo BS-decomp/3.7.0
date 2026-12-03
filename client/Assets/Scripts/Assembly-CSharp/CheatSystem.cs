@@ -319,6 +319,10 @@ public class CheatSystem : MonoBehaviour
 
 	private void Start()
 	{
+		if (Application.platform != RuntimePlatform.Android)
+		{
+			return;
+		}
 		AntiSpeedHack.detectListener = (OnDetectListener)Delegate.Combine(AntiSpeedHack.detectListener, new OnDetectListener(Quit));
 		OnApplicationFocus(true);
 		CheckDevicesBans();
@@ -421,6 +425,10 @@ public class CheatSystem : MonoBehaviour
 
 	private void OnApplicationFocus(bool pause)
 	{
+		if (Application.platform != RuntimePlatform.Android)
+		{
+			return;
+		}
 		if (pause && !Application.isEditor)
 		{
 			vp_Timer.In(0.5f, () =>
