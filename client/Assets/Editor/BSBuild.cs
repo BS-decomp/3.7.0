@@ -17,7 +17,7 @@ public static class BSBuild
 
     static string Home { get { return Environment.GetEnvironmentVariable("HOME"); } }
 
-    static string ProjectRoot { get { return Path.Combine(Home, "bs370"); } }
+    static string ProjectRoot { get { return Path.GetFullPath(Path.Combine(Application.dataPath, "..", "..")); } }
 
     static string BuildRoot { get { return Path.Combine(ProjectRoot, "build"); } }
 
