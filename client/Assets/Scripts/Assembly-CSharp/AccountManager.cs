@@ -12,6 +12,8 @@ public class AccountManager : MonoBehaviour
 
 	public static CryptoBool isConnect = false;
 
+	public static bool isLocal = false;
+
 	public static CryptoString AccountID;
 
 	public static CryptoString AccountToken;
@@ -46,6 +48,19 @@ public class AccountManager : MonoBehaviour
 		}
 	}
 
+	private void OnApplicationPause(bool pause)
+	{
+		if (pause)
+		{
+			SaveLocal();
+		}
+	}
+
+	private void OnApplicationQuit()
+	{
+		SaveLocal();
+	}
+
 	private void Awake()
 	{
 		if (instance == null)
@@ -63,6 +78,76 @@ public class AccountManager : MonoBehaviour
 	{
 		GameObject gameObject = new GameObject("AccountManager");
 		gameObject.AddComponent<AccountManager>();
+	}
+
+	public static void LoginLocal()
+	{
+		if (instance == null)
+		{
+			Init();
+		}
+		string text = AndroidNativeFunctions.GetAndroidID();
+		if (string.IsNullOrEmpty(text))
+		{
+			text = SystemInfo.deviceUniqueIdentifier;
+		}
+		if (string.IsNullOrEmpty(text))
+		{
+			text = "localplayer";
+		}
+		AccountID = text;
+		AccountData accountData = null;
+		string text2 = PlayerPrefs.GetString("LocalAccountData", string.Empty);
+		if (!string.IsNullOrEmpty(text2))
+		{
+			try
+			{
+				accountData = AccountConvert.Deserialize(text2);
+			}
+			catch (Exception e)
+			{
+				Debug.LogWarning("[Account] local load failed: " + e);
+			}
+		}
+		if (accountData == null || string.IsNullOrEmpty((string)accountData.AccountName))
+		{
+			accountData = CreateLocalData();
+			accountData.AccountName = "Player" + ((text.Length > 4) ? text.Substring(text.Length - 4) : "0000");
+		}
+		instance.DefaultData = CreateLocalData();
+		instance.Data = accountData;
+		isLocal = true;
+		isConnect = true;
+		SaveLocal();
+		Debug.Log("[Account] local id=" + text + " name=" + (string)accountData.AccountName);
+	}
+
+	private static AccountData CreateLocalData()
+	{
+		AccountData accountData = new AccountData();
+		accountData.Weapons.Add(new AccountWeapon { ID = 12, Buy = true });
+		accountData.Weapons.Add(new AccountWeapon { ID = 4, Buy = true });
+		accountData.Weapons.Add(new AccountWeapon { ID = 3, Buy = true });
+		accountData.GameVersion = VersionManager.bundleVersion;
+		accountData.AndroidID = AndroidNativeFunctions.GetAndroidID();
+		return accountData;
+	}
+
+	public static void SaveLocal()
+	{
+		if (!isLocal || instance == null)
+		{
+			return;
+		}
+		try
+		{
+			PlayerPrefs.SetString("LocalAccountData", AccountConvert.Serialize(instance.Data, false));
+			PlayerPrefs.Save();
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Account] local save failed: " + e);
+		}
 	}
 
 	public static void Login(Action<bool> complete, Action<string> failed)
@@ -164,6 +249,13 @@ public class AccountManager : MonoBehaviour
 
 	public static void UpdateName(string newName, Action<string> complete, Action<string> failed)
 	{
+		if (isLocal)
+		{
+			instance.Data.AccountName = newName;
+			SaveLocal();
+			complete(newName);
+			return;
+		}
 		Firebase firebase = new Firebase();
 		firebase.Child("Players").Child("LockNames").GetValue((string result) =>
 		{
@@ -206,6 +298,10 @@ public class AccountManager : MonoBehaviour
 
 	public static void UpdateLastLogin()
 	{
+		if (isLocal)
+		{
+			return;
+		}
 		Firebase firebase = new Firebase();
 		firebase.Auth = AccountToken;
 		JsonObject jsonObject = new JsonObject();

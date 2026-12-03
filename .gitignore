@@ -28,3 +28,12 @@ client/*.user
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Build output (APK/AAB are artifacts produced by BSBuild.cs)
+build/
+*.apk
+*.aab
+
+# Compiled Java classes (source lives in java/com)
+java/classes/
+*.class

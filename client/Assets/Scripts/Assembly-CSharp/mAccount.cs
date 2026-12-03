@@ -8,24 +8,9 @@ public class mAccount : MonoBehaviour
 		{
 			return;
 		}
-		string playerID = string.Empty;
-		string[] emails = AndroidNativeFunctions.GetEmails();
-		if (emails.Length != 0)
-		{
-			playerID = emails[0];
-			playerID = playerID.Remove(playerID.LastIndexOf("@"));
-			playerID = playerID.Replace(".", "*");
-			mPopUp.SetActiveWait(true, Localization.Get("Connect to the account") + ": " + playerID);
-			playerID = playerID.ToLower();
-			vp_Timer.In(1f, () =>
-			{
-				AccountManager.Login(playerID, Login, LoginError);
-			});
-		}
-		else
-		{
-			mPopUp.ShowPopup(Localization.Get("Error") + ": " + Localization.Get("Your device is not found a Google Account"), "Account", Localization.Get("Exit"), Exit, Localization.Get("Connect"), Start);
-		}
+		AccountManager.LoginLocal();
+		EventManager.Dispatch("AccountUpdate");
+		WeaponManager.UpdateData();
 	}
 
 	private void Login(bool isCreated)

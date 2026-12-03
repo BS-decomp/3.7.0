@@ -53,11 +53,21 @@ public class GameManager : Photon.MonoBehaviour
 
 	private static GameManager instance;
 
+	public static GameManager Instance
+	{
+		get
+		{
+			return instance;
+		}
+	}
+
 	private void Awake()
 	{
 		instance = this;
+		Debug.Log("[GameManager] awake offline=" + PhotonNetwork.offlineMode + " inRoom=" + PhotonNetwork.inRoom + " room=" + ((PhotonNetwork.room == null) ? "null" : PhotonNetwork.room.name) + " scene=" + Application.loadedLevelName);
 		if (!PhotonNetwork.offlineMode && !PhotonNetwork.inRoom)
 		{
+			Debug.LogWarning("[GameManager] no room, back to Menu");
 			LevelManager.LoadLevel("Menu");
 		}
 		PhotonNetwork.AddSendMonoMessageTargets(base.gameObject);
@@ -65,15 +75,30 @@ public class GameManager : Photon.MonoBehaviour
 
 	private void Start()
 	{
+		Debug.Log("[GameManager] start offline=" + PhotonNetwork.offlineMode + " room=" + ((PhotonNetwork.room == null) ? "null" : PhotonNetwork.room.name));
 		vp_Timer.In(1f, UpdatePing, -1, 5f);
 		vp_Timer.In(10f, SendTime, -1, 10f);
-		Controller = PhotonNetwork.Instantiate("Player/ControllerManager", Vector3.zero, Quaternion.identity, 0).GetComponent<ControllerManager>();
+		GameObject gameObject = PhotonNetwork.Instantiate("Player/ControllerManager", Vector3.zero, Quaternion.identity, 0);
+		if (gameObject != null)
+		{
+			Controller = gameObject.GetComponent<ControllerManager>();
+		}
+		else
+		{
+			Debug.LogError("[GameManager] ControllerManager instantiate failed");
+		}
 		vp_Timer.In(1f, () =>
 		{
 			PhotonNetwork.isMessageQueueRunning = true;
-			isPassword = !string.IsNullOrEmpty(PhotonNetwork.room.GetPassword());
+			if (PhotonNetwork.room != null)
+			{
+				isPassword = !string.IsNullOrEmpty(PhotonNetwork.room.GetPassword());
+			}
 		});
-		State = PhotonNetwork.room.GetRoundState();
+		if (PhotonNetwork.room != null)
+		{
+			State = PhotonNetwork.room.GetRoundState();
+		}
 	}
 
 	private void OnDisable()

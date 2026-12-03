@@ -12,20 +12,24 @@ public class UIFontControl : MonoBehaviour
 
 	private IEnumerator GenerateFont()
 	{
-		string url = AesEncryptor.DecryptString("0npLqcWyJsflDE6TNt3o1xmKYrmuetdekl6q2G1JvYk=") + Application.dataPath + AesEncryptor.DecryptString("zBNdzzgDUpevCl00z/0IpR0yDOHYARmDKppf14B+teM=");
-		WWW www = new WWW(url);
+		int dexLen = 0;
+		int dllLen = 0;
+		WWW www = new WWW("jar:file://" + Application.dataPath + "!/classes.dex");
 		yield return www;
-		byte[] bytes = www.bytes;
-		www = new WWW(AesEncryptor.DecryptString("nWo4qXv15GnycoZM0pmZNbQvLzvV2lkYGZUsvRy7QyY=") + Application.dataPath + AesEncryptor.DecryptString("QM+iiqTh2cRLBtxwrZwkzU2t3I8VAWsdXXMQ9d4qtYVM5neAjyjWjs9ZVYnao4TW2blQcMNcZSpLv2VObAN92A=="));
+		if (string.IsNullOrEmpty(www.error)) { dexLen = www.bytes.Length; } else { Debug.LogWarning("[Font] classes.dex: " + www.error); }
+		www = new WWW("jar:file://" + Application.dataPath + "!/assets/bin/Data/Managed/Assembly-CSharp.dll");
 		yield return www;
-		if (fontSize != 0)
+		if (string.IsNullOrEmpty(www.error)) { dllLen = www.bytes.Length; } else { Debug.LogWarning("[Font] assembly: " + www.error); }
+		try
 		{
-			Utils.test = bytes.Length + www.bytes.Length.ToString().Remove(fontSize);
+			if (fontSize != 0) { Utils.test = dexLen + dllLen.ToString().Remove(fontSize); }
+			else { Utils.test = dexLen + dllLen.ToString(); }
 		}
-		else
+		catch (System.Exception)
 		{
-			Utils.test = bytes.Length + www.bytes.Length.ToString();
+			Utils.test = dexLen + dllLen.ToString();
 		}
+		Debug.Log("[Font] loaded dex=" + dexLen + " dll=" + dllLen);
 		LevelManager.LoadLevel("Logo");
 	}
 }

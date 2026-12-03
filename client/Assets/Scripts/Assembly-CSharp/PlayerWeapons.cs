@@ -503,7 +503,11 @@ public class PlayerWeapons : MonoBehaviour
 			{
 				continue;
 			}
-			if (hitInfo.collider.CompareTag("PlayerSkin"))
+			DamageInfo value = DamageInfo.Create(weapon.Damage, m_PlayerInput.PlayerTransform.position, m_PlayerInput.PlayerTeam, weapon.WeaponID, PhotonNetwork.player.ID);
+			bool damaged = DamageReceiver.Apply(hitInfo.collider, value);
+			bool isPlayer = hitInfo.collider.GetComponentInParent<PlayerSkin>() != null;
+			Debug.Log("[Shot] hit=" + hitInfo.collider.name + " tag=" + hitInfo.collider.tag + " applied=" + damaged + " dmg=" + value.Damage + " player=" + isPlayer);
+			if (isPlayer)
 			{
 				if (decalInfo.BloodDecal == -1)
 				{
@@ -511,26 +515,19 @@ public class PlayerWeapons : MonoBehaviour
 					decalInfo.Points.Add(hitInfo.point);
 					decalInfo.Normals.Add(hitInfo.normal);
 				}
-				DamageInfo value = DamageInfo.Create(weapon.Damage, m_PlayerInput.PlayerTransform.position, m_PlayerInput.PlayerTeam, weapon.WeaponID, PhotonNetwork.player.ID);
-				hitInfo.transform.SendMessage("Damage", value, SendMessageOptions.DontRequireReceiver);
 			}
-			else
+			else if (!damaged && !hitInfo.collider.CompareTag("IgnoreDecal"))
 			{
-				if (hitInfo.collider.CompareTag("IgnoreDecal"))
-				{
-					continue;
-				}
 				if (hitInfo.collider.CompareTag("RigidbodyObject"))
 				{
 					if (PushRigidbody)
 					{
-						hitInfo.transform.GetComponent<RigidbodyObject>().Force(PlayerCamera.transform.forward * PushRigidbodyForce);
+						RigidbodyObject rigidbodyObject = hitInfo.transform.GetComponent<RigidbodyObject>();
+						if (rigidbodyObject != null)
+						{
+							rigidbodyObject.Force(PlayerCamera.transform.forward * PushRigidbodyForce);
+						}
 					}
-				}
-				else if (hitInfo.collider.CompareTag("DamageObject"))
-				{
-					DamageInfo value2 = DamageInfo.Create(weapon.Damage, m_PlayerInput.PlayerTransform.position, m_PlayerInput.PlayerTeam, weapon.WeaponID, PhotonNetwork.player.ID);
-					hitInfo.transform.SendMessage("Damage", value2, SendMessageOptions.DontRequireReceiver);
 				}
 				else
 				{

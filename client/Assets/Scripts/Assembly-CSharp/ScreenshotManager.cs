@@ -16,7 +16,7 @@ public class ScreenshotManager : MonoBehaviour
 		if (Input.GetKeyDown(KeyCode.G))
 		{
 			string filename = "C:/Users/Tibers/Desktop/WeaponScreenshot " + DateTime.Now.ToString("ddhhmmss") + ".png";
-			Application.CaptureScreenshot(filename, 2);
+			ScreenCapture.CaptureScreenshot(filename, 2);
 		}
 	}
 }

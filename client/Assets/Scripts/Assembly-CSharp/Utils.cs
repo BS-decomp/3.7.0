@@ -10,6 +10,40 @@ public class Utils : MonoBehaviour
 {
 	public static string test = string.Empty;
 
+	[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+	private static void ApplyFrameRate()
+	{
+		int[] rates = new int[4] { 30, 60, 90, 120 };
+		int idx = Mathf.Clamp(PlayerPrefs.GetInt("MaxFPS", 3), 0, rates.Length - 1);
+		QualitySettings.vSyncCount = 0;
+		Application.targetFrameRate = rates[idx];
+	}
+
+	[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+	private static void ApplyAndroidDisplay()
+	{
+		if (Application.platform != RuntimePlatform.Android)
+		{
+			return;
+		}
+		try
+		{
+			using (AndroidJavaClass player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+			{
+				AndroidJavaObject activity = player.GetStatic<AndroidJavaObject>("currentActivity");
+				using (AndroidJavaClass rr = new AndroidJavaClass("com.rexetstudio.refresh.RefreshRate"))
+				{
+					rr.CallStatic("applyMax", activity);
+				}
+				Debug.Log("[FPS] screen=" + Screen.currentResolution.width + "x" + Screen.currentResolution.height + "@" + Screen.currentResolution.refreshRate + " target=" + Application.targetFrameRate);
+			}
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Perm] " + e);
+		}
+	}
+
 	public static string GetProjectPath()
 	{
 		return Directory.GetParent(Application.dataPath).FullName;
