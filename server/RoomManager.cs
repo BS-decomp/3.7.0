@@ -104,18 +104,20 @@ public sealed class RoomManager
 
     private MapData? FindMap(string key, GameMode mode)
     {
+        bool zombie = mode == GameMode.Zombie;
         if (!string.IsNullOrWhiteSpace(key))
         {
-            MapData? exact = null;
-            if (_maps.TryGetValue(key, out MapData? direct)) exact = direct;
-            else
+            MapData? exact = MapLookup.Find(_maps, key, "", zombie);
+            if (exact == null)
             {
                 foreach (KeyValuePair<string, MapData> kv in _maps)
                 {
+                    MapData map = kv.Value;
+                    if (map.IsZombie != zombie) continue;
                     if (kv.Key.EndsWith("/" + key, StringComparison.OrdinalIgnoreCase) ||
-                        kv.Value.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+                        map.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
                     {
-                        exact = kv.Value;
+                        exact = map;
                         break;
                     }
                 }
@@ -135,6 +137,7 @@ public sealed class RoomManager
         foreach (MapData map in _maps.Values)
         {
             if (!seen.Add(map)) continue;
+            if (map.IsZombie != zombie) continue;
             if (_rules.Allows(mode, map.Name)) candidates.Add(map);
         }
         if (candidates.Count == 0) return null;

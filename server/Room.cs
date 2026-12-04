@@ -234,13 +234,9 @@ public sealed class Room
                     continue;
                 }
 
-                if (now - p.LastInputTime > 8f)
-                {
-                    p.Alive = false;
-                    p.Health = 0;
-                    p.RespawnAt = now + 3f;
-                    continue;
-                }
+                // No AFK kill: standing still or losing input must never
+                // count as a death. Bots and players stay alive until an
+                // actual enemy, the void or the round timer kills them.
 
                 if (!p.PosDriven) ApplyMovement(p, now, dt);
 
@@ -339,6 +335,10 @@ public sealed class Room
         p.ReloadEnd = 0f;
         p.NextFire = now;
         p.SpawnProtect = now + 2f;
+        // A fresh spawn gives the client a full grace window to send input.
+        // Without this, a player whose timer already expired is killed on the
+        // next tick and loops respawn -> dead -> respawn.
+        p.LastInputTime = now;
         p.Buttons = 0;
         p.Crouch = false;
         p.Grounded = false;
@@ -592,8 +592,21 @@ public sealed class Room
             if (p.StuckChecks >= 3)
             {
                 p.StuckChecks = 0;
-                if (Verbose) Console.WriteLine($"[pos] unstuck respawn {p.Name}#{p.Id}");
-                Respawn(p, now);
+                // Pressing against a wall, railing or prop is normal
+                // movement, not a death sentence. Only a capsule that is
+                // actually embedded in geometry needs help: push it to the
+                // nearest free spot without killing the player.
+                Vector3 probe = p.Position;
+                Vector3 probeVelocity = Vector3.Zero;
+                Collision.Resolve(Map, ref probe, ref probeVelocity, p.Cache);
+                if ((probe - p.Position).LengthSquared() > 0.0025f)
+                {
+                    p.Position = probe;
+                    p.Velocity = probeVelocity;
+                    p.Grounded = false;
+                    if (Verbose)
+                        Console.WriteLine($"[pos] unstuck move {p.Name}#{p.Id} -> ({probe.X:F2},{probe.Y:F2},{probe.Z:F2})");
+                }
             }
         }
 

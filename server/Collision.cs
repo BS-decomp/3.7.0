@@ -24,14 +24,15 @@ public static class Collision
         if (grounded && velocity.Y < 0f) velocity.Y = 0f;
     }
 
-    public static void Resolve(MapData map, ref Vector3 position, ref Vector3 velocity, List<int> cache)
+    public static void Resolve(MapData map, ref Vector3 position, ref Vector3 velocity, List<int> cache,
+        float radius = Radius, float height = Height)
     {
         for (int pass = 0; pass < 2; pass++)
         {
-            Vector3 low = position + new Vector3(0, Radius, 0);
-            Vector3 high = position + new Vector3(0, Height - Radius, 0);
-            Vector3 min = Vector3.Min(low, high) - new Vector3(Radius + 0.05f);
-            Vector3 max = Vector3.Max(low, high) + new Vector3(Radius + 0.05f);
+            Vector3 low = position + new Vector3(0, radius, 0);
+            Vector3 high = position + new Vector3(0, height - radius, 0);
+            Vector3 min = Vector3.Min(low, high) - new Vector3(radius + 0.05f);
+            Vector3 max = Vector3.Max(low, high) + new Vector3(radius + 0.05f);
             map.Bvh.Query(min, max, cache);
 
             for (int i = 0; i < cache.Count; i++)
@@ -39,16 +40,16 @@ public static class Collision
                 ref Tri tri = ref map.Solid[cache[i]];
                 for (int s = 0; s < 3; s++)
                 {
-                    Vector3 center = position + new Vector3(0, Radius + (Height - Radius * 2f) * (s / 2f), 0);
+                    Vector3 center = position + new Vector3(0, radius + (height - radius * 2f) * (s / 2f), 0);
                     Vector3 closest = ClosestPointOnTriangle(center, tri);
                     Vector3 delta = center - closest;
                     float dist2 = delta.LengthSquared();
                     if (!float.IsFinite(dist2)) continue;
-                    if (dist2 >= Radius * Radius) continue;
+                    if (dist2 >= radius * radius) continue;
 
                     float dist = MathF.Sqrt(dist2);
                     Vector3 normal = dist > 1e-5f ? delta / dist : tri.Normal;
-                    position += normal * (Radius - dist);
+                    position += normal * (radius - dist);
 
                     float vn = Vector3.Dot(velocity, normal);
                     if (vn < 0f) velocity -= normal * vn;
@@ -57,12 +58,35 @@ public static class Collision
         }
     }
 
-    public static bool TryFit(MapData map, ref Vector3 position, List<int> cache, float maxPush)
+    public static bool TryFit(MapData map, ref Vector3 position, List<int> cache, float maxPush,
+        float radius = Radius, float height = Height)
     {
         Vector3 original = position;
         Vector3 velocity = Vector3.Zero;
-        Resolve(map, ref position, ref velocity, cache);
+        Resolve(map, ref position, ref velocity, cache, radius, height);
         return (position - original).Length() <= maxPush;
+    }
+
+    /// <summary>True when a capsule with the given radius fits at the position.</summary>
+    public static bool PointFree(MapData map, Vector3 position, float radius, List<int> cache)
+    {
+        Vector3 low = position + new Vector3(0, radius, 0);
+        Vector3 high = position + new Vector3(0, Height - radius, 0);
+        Vector3 min = Vector3.Min(low, high) - new Vector3(radius + 0.04f);
+        Vector3 max = Vector3.Max(low, high) + new Vector3(radius + 0.04f);
+        map.Bvh.Query(min, max, cache);
+
+        for (int s = 0; s < 3; s++)
+        {
+            Vector3 center = position + new Vector3(0, radius + (Height - radius * 2f) * (s / 2f), 0);
+            for (int i = 0; i < cache.Count; i++)
+            {
+                ref Tri tri = ref map.Solid[cache[i]];
+                Vector3 closest = ClosestPointOnTriangle(center, tri);
+                if ((center - closest).LengthSquared() < radius * radius) return false;
+            }
+        }
+        return true;
     }
 
     public static bool CheckGround(MapData map, Vector3 position)

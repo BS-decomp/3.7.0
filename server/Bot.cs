@@ -9,6 +9,9 @@ namespace VlalStrike.Server;
 public static class Bot
 {
     private const float Rad2Deg = 180f / MathF.PI;
+    public static double PathMs;
+    public static long PathCalls;
+    public static int PathFails;
 
     private sealed class Shared
     {
@@ -91,6 +94,12 @@ public static class Bot
         public float GoalAt;
         public float NextInputAt;
         public float LastAiAt;
+        public float NextThinkAt;
+        public bool OutFire;
+        public bool OutJump;
+        public Vector3 OutWish;
+        public double AiMs;
+        public int AiCalls;
         public float NextStuckAt;
         public Vector3 StuckPos;
         public int Stuck;
@@ -98,6 +107,11 @@ public static class Bot
         public bool JumpQueued;
         public int TargetId = -1;
         public float TargetSeenAt;
+        public float LastTargetSeenAt;
+        public float AcquiredAt;
+        public bool ShotLogged;
+        public double ReactMs;
+        public long ReactCount;
         public bool Firing;
         public float FireUntil;
         public float NextBurstAt;
@@ -123,10 +137,19 @@ public static class Bot
         public bool GoalIsClimb;
         public int JumpIndex = -1;
         public bool DefenseGoal;
+        public bool CampSet;
+        public bool CampReached;
+        public int CampRank = -1;
+        public int CampNode = -1;
+        public Vector3 CampPos;
+        public readonly HashSet<int> BadCamps = new();
+        public float NextCampTryAt;
+        public float NextPeekAt;
         public Vector3 TravelFrom;
         public float TravelAt;
         public float Traveled;
         public int Jumps;
+        public int Inputs;
         public int StuckEvents;
         public int StuckStreak;
 
@@ -136,7 +159,7 @@ public static class Bot
             Shared = shared;
             Rng = new Random(name.GetHashCode() ^ Environment.TickCount ^ accountIndex);
             AimSkill = 0.62f + (float)Rng.NextDouble() * 0.34f;
-            ReactionTime = 0.16f + (float)Rng.NextDouble() * 0.26f;
+            ReactionTime = 0.06f + (float)Rng.NextDouble() * 0.05f;
             Token = NameRules.Sha256Hex("vlal-bot-token-" + name + "-" + accountIndex);
             Listener = new EventBasedNetListener();
             Net = new NetManager(Listener) { UnconnectedMessagesEnabled = true, AutoRecycle = true };
@@ -270,6 +293,11 @@ public static class Bot
                         PathAt = 0f;
                         JumpIndex = -1;
                         DefenseGoal = false;
+                        CampSet = false;
+                        CampReached = false;
+                        CampRank = -1;
+                        CampNode = -1;
+                        BadCamps.Clear();
                         TravelFrom = MyPos;
                         TravelAt = ClockNow;
                         Traveled = 0f;
@@ -368,6 +396,8 @@ public static class Bot
                                 HasGoal = false;
                                 Firing = false;
                                 NextWeaponAt = 0f;
+                                CampSet = false;
+                                CampRank = -1;
                             }
                         }
                         else if (kind == Protocol.ERespawn)
@@ -398,6 +428,10 @@ public static class Bot
                                 PathAt = 0f;
                                 JumpIndex = -1;
                                 DefenseGoal = false;
+                                CampSet = false;
+                                CampReached = false;
+                                CampRank = -1;
+                                CampNode = -1;
                                 TravelFrom = MyPos;
                                 TravelAt = ClockNow;
                                 Console.WriteLine($"[{Name}] respawn me at ({x:F1},{y:F1},{z:F1}) team={team} zombie={zombie} hp={health}/{maxHealth} slot={slot}");
@@ -511,29 +545,49 @@ public static class Bot
 
         private NavMesh? GetNav(MapData map)
         {
-            if (Shared.Navs.TryGetValue(map.Name, out NavMesh? nav)) return nav;
+            if (Shared.Navs.TryGetValue(map.Key, out NavMesh? nav)) return nav;
             long started = Environment.TickCount64;
             nav = NavMesh.LoadOrBuild(map);
-            Shared.Navs[map.Name] = nav;
-            Console.WriteLine($"[{Name}] nav {map.Name}: {nav.Nodes.Length} nodes in {Environment.TickCount64 - started} ms");
+            Shared.Navs[map.Key] = nav;
+            Console.WriteLine($"[{Name}] nav {map.Key}: {nav.Nodes.Length} nodes in {Environment.TickCount64 - started} ms");
             return nav;
         }
 
         private bool SetPath(Vector3 goal, float now, bool force = false)
         {
-            if (Nav == null) return false;
-            if (!force && Path.Count > 0 && now - PathAt < 0.6f && HorizontalDist(goal, PathGoal) < 3f)
-                return true;
+            long pathStart = Stopwatch.GetTimestamp();
+            bool ok = false;
+            try
+            {
+                if (Nav == null) return false;
+                if (!force && Path.Count > 0 && now - PathAt < 0.6f && HorizontalDist(goal, PathGoal) < 3f)
+                {
+                    ok = true;
+                    return true;
+                }
 
-            Path.Clear();
-            PathJumps.Clear();
+                Path.Clear();
+                PathJumps.Clear();
                 PathKinds.Clear();
-            PathGoal = goal;
-            PathAt = now;
-            PathIndex = 0;
-            JumpIndex = -1;
-            if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds) || Path.Count == 0) return false;
-            return true;
+                PathGoal = goal;
+                PathAt = now;
+                PathIndex = 0;
+                JumpIndex = -1;
+                if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds) || Path.Count == 0) return false;
+                ok = true;
+                return true;
+            }
+            finally
+            {
+                PathMs += (Stopwatch.GetTimestamp() - pathStart) * 1000.0 / Stopwatch.Frequency;
+                PathCalls++;
+                if (!ok)
+                {
+                    PathFails++;
+                    if (PathFails % 200 == 1)
+                        Console.WriteLine($"[path] fail {Name} map={Map?.Key ?? "?"} from=({MyPos.X:F1},{MyPos.Y:F1},{MyPos.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
+                }
+            }
         }
 
         private byte PathKindAt(int index)
@@ -559,7 +613,7 @@ public static class Bot
                 Vector3 wp = Path[PathIndex];
                 byte kind = PathKindAt(PathIndex);
                 bool climbing = kind == (byte)NavMesh.LinkKind.Climb;
-                float dist = climbing ? (MyPos - wp).Length() : HorizontalDist(MyPos, wp);
+                float dist = (MyPos - wp).Length();
                 bool nextJump = PathJumps.Count > PathIndex + 1 && PathJumps[PathIndex + 1];
 
                 if (nextJump && JumpIndex != PathIndex + 1)
@@ -574,7 +628,7 @@ public static class Bot
                     break;
                 }
 
-                float reach = climbing ? 1.15f : 0.8f;
+                float reach = climbing ? 1.15f : 1.0f;
                 if (dist > reach) break;
                 PathIndex++;
             }
@@ -601,6 +655,17 @@ public static class Bot
                 float cdy = PathClimbTarget.Y - MyPos.Y;
                 float chd = HorizontalDist(MyPos, PathClimbTarget);
                 PathClimbPitch = -MathF.Atan2(cdy, MathF.Max(0.05f, chd)) * Rad2Deg;
+
+                // The climb volume starts at the takeoff node. Steering at
+                // the landing node while still metres below it just pushes
+                // into the wall under the camp.
+                if (PathIndex > 0)
+                {
+                    Vector3 takeoff = Path[PathIndex - 1];
+                    if (HorizontalDist(MyPos, takeoff) > 0.9f ||
+                        MathF.Abs(MyPos.Y - takeoff.Y) > 1.0f)
+                        target = takeoff;
+                }
             }
 
             Vector3 to = target - MyPos;
@@ -758,11 +823,138 @@ public static class Bot
             return false;
         }
 
+        /// <summary>Camp spots ordered for this room: good cover plus a mild
+        /// preference for spots on the survivors' half of the map.</summary>
+        private List<(int Node, Vector3 Pos, float Score)> CampCandidates()
+        {
+            List<(int Node, Vector3 Pos, float Score)> list = new();
+            if (Nav == null || Nav.Camps.Length == 0) return list;
+
+            Vector3 anchor = MyPos;
+            if (Map != null && Map.BlueIndex >= 0 && Map.BlueIndex < Map.Spawns.Length)
+                anchor = Map.Spawns[Map.BlueIndex].Position;
+
+            foreach (NavMesh.CampSpot camp in Nav.Camps)
+            {
+                Vector3 p = Nav.Nodes[camp.Node].Pos;
+                float dist = HorizontalDist(p, anchor);
+                float score = camp.Score - dist * 0.035f;
+                if (dist < 7f) score -= 3f;
+                if (dist > 70f) score -= 2f;
+                list.Add((camp.Node, p, score));
+            }
+            list.Sort((a, b) => b.Score.CompareTo(a.Score));
+            return list;
+        }
+
+        private int CampSeed(int count)
+        {
+            int hash = 17;
+            hash = hash * 31 + JoinedRoomId;
+            string key = Map?.Key ?? "";
+            for (int i = 0; i < key.Length; i++) hash = hash * 31 + key[i];
+            hash &= 0x7fffffff;
+            return hash % Math.Min(3, count);
+        }
+
+        private Vector3 GuardOffset()
+        {
+            float a = (MyId * 2.399963f + (float)Rng.NextDouble() * 0.5f) % (MathF.PI * 2f);
+            float r = 0.8f + (MyId % 3) * 0.55f;
+            return new Vector3(MathF.Sin(a) * r, 0f, MathF.Cos(a) * r);
+        }
+
+        /// <summary>Full 3D distance to the hold spot. Horizontal-only distance
+        /// made bots "arrive" at the floor underneath a raised camp.</summary>
+        private float CampDist()
+        {
+            Vector3 d = MyPos - CampPos;
+            return MathF.Sqrt(d.X * d.X + d.Y * d.Y + d.Z * d.Z);
+        }
+
+        /// <summary>Paths to one of the mined hold spots. Every survivor in a
+        /// room picks the same camp; small per-bot offsets keep them from
+        /// stacking on a single nav node.</summary>
+        private bool TrySetCampPath(float now, int alternate, bool force)
+        {
+            if (Nav == null || Nav.Nodes.Length == 0) return false;
+            List<(int Node, Vector3 Pos, float Score)> camps = CampCandidates();
+            if (camps.Count == 0) return false;
+
+            if (CampRank < 0 || CampRank >= camps.Count) CampRank = CampSeed(camps.Count);
+            if (alternate > 0) CampRank = (CampRank + alternate) % camps.Count;
+            if (force && CampRank < 0) CampRank = 0;
+
+            int limit = Math.Min(camps.Count, 5);
+            int myComp = Nav.ComponentAt(MyPos);
+            for (int attempt = 0; attempt < limit; attempt++)
+            {
+                int rank = (CampRank + attempt) % limit;
+                (int node, Vector3 basePos, float score) = camps[rank];
+                if (BadCamps.Contains(node)) continue;
+                // A camp in another component cannot be walked to from here;
+                // skip it before paying for a doomed A* query.
+                if (myComp >= 0 && Nav.ComponentOf(node) != myComp) continue;
+
+                int guard = Nav.NearestNode(basePos + GuardOffset(), 3.0f, 1.8f);
+                Vector3 goal = guard >= 0 ? Nav.Nodes[guard].Pos : basePos;
+                if (MathF.Abs(goal.Y - basePos.Y) > 1.4f) goal = basePos;
+                if (!SetPath(goal, now, true)) continue;
+
+                // The route must actually end on the camp level. A path that
+                // stops at the floor under the spot used to leave survivors
+                // piled against the wall while the game thought they arrived.
+                if (Path.Count == 0 ||
+                    MathF.Abs(Path[^1].Y - goal.Y) > 0.6f ||
+                    HorizontalDist(Path[^1], goal) > 1.0f)
+                    continue;
+
+                if (!CampSet)
+                    Console.WriteLine($"[{Name}] camp rank={rank} ({basePos.X:F1},{basePos.Y:F1},{basePos.Z:F1}) score={score:F1}");
+                CampRank = rank;
+                CampNode = node;
+                CampPos = basePos;
+                CampSet = true;
+                CampReached = false;
+                Goal = goal;
+                GoalAt = now;
+                HasGoal = true;
+                DefenseGoal = true;
+                GoalIsClimb = goal.Y > MyPos.Y + 0.4f;
+                return true;
+            }
+
+            CampSet = false;
+            return false;
+        }
+
+        /// <summary>When a zombie has no human in sight it sweeps the likely
+        /// survivor camps instead of picking a random nav node.</summary>
+        private bool TrySetCampHuntPath(float now)
+        {
+            if (Nav == null) return false;
+            List<(int Node, Vector3 Pos, float Score)> camps = CampCandidates();
+            int limit = Math.Min(camps.Count, 4);
+            for (int i = 0; i < limit; i++)
+            {
+                Vector3 goal = camps[i].Pos;
+                if (SetPath(goal, now, true))
+                {
+                    Goal = goal;
+                    GoalAt = now;
+                    HasGoal = true;
+                    DefenseGoal = false;
+                    GoalIsClimb = goal.Y > MyPos.Y + 0.4f;
+                    return true;
+                }
+                if (TrySetClimbPath(now, goal)) return true;
+            }
+            return false;
+        }
+
         private MapData? ResolveMap(string map, string category)
         {
-            if (Shared.Maps.TryGetValue(map, out MapData? found)) return found;
-            if (!string.IsNullOrEmpty(category) && Shared.Maps.TryGetValue(category + "/" + map, out found)) return found;
-            return null;
+            return MapLookup.Find(Shared.Maps, map, category, Mode == (byte)GameMode.Zombie);
         }
 
         private void CreateOrJoin(NetPeer peer)
@@ -891,8 +1083,6 @@ public static class Bot
             }
 
             if (now < NextInputAt) return;
-            float aiDt = MathF.Max(0.005f, now - LastAiAt);
-            LastAiAt = now;
             NextInputAt = now + 1f / 30f;
 
             if (now >= NextWeaponAt)
@@ -901,7 +1091,22 @@ public static class Bot
                 NextWeaponAt = now + 30f;
             }
 
-            UpdateAi(now, MathF.Min(aiDt, 0.1f));
+            // The input heartbeat runs every tick; the expensive AI runs at
+            // 10 Hz. With 120 bots on one thread the old 30 Hz AI starved the
+            // input, the server dropped everyone as AFK and they entered a
+            // respawn/death loop.
+            if (now >= NextThinkAt)
+            {
+                NextThinkAt = now + 0.05f + (float)Rng.NextDouble() * 0.03f;
+                float aiDt = MathF.Max(0.01f, now - LastAiAt);
+                LastAiAt = now;
+                long aiStart = Stopwatch.GetTimestamp();
+                UpdateAi(now, MathF.Min(aiDt, 0.35f));
+                AiMs += (Stopwatch.GetTimestamp() - aiStart) * 1000.0 / Stopwatch.Frequency;
+                AiCalls++;
+            }
+
+            SendInput(now);
         }
 
         private void SendWeapon()
@@ -944,9 +1149,18 @@ public static class Bot
             {
                 if (visibleId != TargetId)
                 {
+                    // A one-tick line-of-sight flicker must not restart the
+                    // reaction timer; keep it if the same enemy was seen
+                    // within the last 1.2 seconds.
+                    if (now - LastTargetSeenAt > 1.2f)
+                    {
+                        TargetSeenAt = now;
+                        AcquiredAt = now;
+                        ShotLogged = false;
+                    }
                     TargetId = visibleId;
-                    TargetSeenAt = now;
                 }
+                LastTargetSeenAt = now;
 
                 Vector3 aimPoint = visiblePos + new Vector3(0f, 1.15f, 0f);
                 Vector3 eye = MyPos + new Vector3(0f, 1.62f, 0f);
@@ -966,8 +1180,9 @@ public static class Bot
             }
             else
             {
-                TargetId = -1;
                 Firing = false;
+                // Keep TargetId as short-term memory: reacquiring the same
+                // enemy within 1.2 s should not look like a brand-new target.
             }
 
             Vector3 threat = Vector3.Zero;
@@ -987,64 +1202,25 @@ public static class Bot
             bool fireNow = false;
             bool sprint = false;
             bool jumpNow = false;
+            bool tdm = !survivor && !zombie;
 
             if (survivor)
             {
-                bool preInfection = RoundPhase <= 1; // waiting or infestation countdown
-                if (hasThreat)
+                // Survivors hold a mined camp spot instead of drifting around
+                // the map. Only a zombie that actually climbs into the spot
+                // forces them to relocate.
+                bool breached = hasThreat && threatDist < 4.2f && threat.Y > MyPos.Y - 1.2f;
+
+                if (breached)
                 {
-                    if (now >= NextRepathAt || !HasGoal || now - GoalAt > 3.5f ||
-                        HorizontalDist(MyPos, Goal) < 1.6f)
+                    if (now >= NextRepathAt && (!CampSet || now - GoalAt > 6f))
                     {
-                        NextRepathAt = now + 0.8f + (float)Rng.NextDouble() * 0.5f;
-                        TrySetFleePath(now, threat);
-                    }
-
-                    if (FollowPath(now, out wish, out bool pathJump))
-                    {
-                        if (pathJump) jumpNow = true;
-                    }
-                    else
-                    {
-                        Vector3 away = MyPos - threat;
-                        away.Y = 0f;
-                        if (away.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(away), 2.2f);
-                        if (wish.LengthSquared() < 0.0001f) jumpNow = true;
-                    }
-
-                    // Kite instead of turning our back: face the zombie,
-                    // strafe sideways and keep firing while retreating.
-                    if (hasVisible)
-                    {
-                        Vector3 away = MyPos - visiblePos;
-                        away.Y = 0f;
-                        if (away.LengthSquared() < 0.0001f) away = new Vector3(0f, 0f, 1f);
-                        away = Vector3.Normalize(away);
-                        Vector3 side = new Vector3(-away.Z, 0f, away.X) * StrafeDir;
-                        float keep = visibleDist < 7f ? 0.75f : 0.45f;
-                        Vector3 kite = away * keep + side * 0.85f;
-                        if (kite.LengthSquared() > 0.0001f)
-                            wish = ChooseDirection(Vector3.Normalize(kite), 1.5f);
-                        if (wish.LengthSquared() < 0.0001f) wish = away;
-
-                        float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
-                        Yaw = MoveAngle(Yaw, targetYaw, 300f * dt);
-                        Pitch = MoveValue(Pitch, visiblePitch, 220f * dt);
-                    }
-                    sprint = true;
-                }
-                else
-                {
-                    bool needDefense = preInfection && !DefenseGoal;
-                    if (needDefense)
-                    {
-                        if (!TrySetDefensePath(now)) TrySetPatrolPath(now);
-                    }
-                    else if (!preInfection && now >= CampUntil &&
-                             (!HasGoal || now - GoalAt > 18f || HorizontalDist(MyPos, Goal) < 1.6f))
-                    {
-                        TrySetPatrolPath(now);
+                        NextRepathAt = now + 0.9f + (float)Rng.NextDouble() * 0.5f;
+                        CampSet = false;
+                        if (!TrySetCampPath(now, 1, true))
+                        {
+                            if (!TrySetFleePath(now, threat)) HasGoal = false;
+                        }
                     }
 
                     if (FollowPath(now, out wish, out bool pathJump))
@@ -1059,19 +1235,114 @@ public static class Bot
                             wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
                         if (wish.LengthSquared() < 0.0001f) jumpNow = true;
                     }
-
-                    // Before the infestation, hold a raised position near the
-                    // spawn and scan the approaches instead of running around.
-                    if (preInfection && HasGoal && HorizontalDist(MyPos, Goal) < 1.5f)
+                    sprint = true;
+                }
+                else
+                {
+                    bool noPath = Path.Count == 0 || PathIndex >= Path.Count;
+                    bool needCamp = !CampSet || !HasGoal || noPath ||
+                                    (now - GoalAt > 10f && CampDist() > 5f);
+                    if (needCamp && now >= NextCampTryAt)
                     {
-                        wish = Vector3.Zero;
-                        CampUntil = now + 3f;
-                        float scanYaw = MathF.Atan2(Goal.X - MyPos.X, Goal.Z - MyPos.Z) * Rad2Deg;
-                        Yaw = MoveAngle(Yaw, scanYaw + MathF.Sin(now * 0.6f) * 35f, 110f * dt);
+                        // A missing route is retried soon; a failed camp is
+                        // blacklisted by the stuck handler, not by waiting.
+                        NextCampTryAt = now + (noPath ? 1.2f : 3.5f);
+                        if (!TrySetCampPath(now, 0, false))
+                        {
+                            if (!TrySetDefensePath(now)) TrySetPatrolPath(now);
+                        }
                     }
-                    else if (!preInfection && IsHighGround())
+
+                    if (FollowPath(now, out wish, out bool pathJump))
                     {
-                        CampUntil = now + 5f + (float)Rng.NextDouble() * 8f;
+                        if (pathJump) jumpNow = true;
+                    }
+                    else if (CampSet && !CampReached)
+                    {
+                        // The route vanished. Keep closing on the hold spot
+                        // directly; the stuck handler will blacklist a camp
+                        // that is truly unreachable.
+                        Vector3 to = CampPos - MyPos;
+                        to.Y = 0f;
+                        if (to.LengthSquared() > 0.01f)
+                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                    }
+                    else if (HasGoal && !CampSet)
+                    {
+                        Vector3 to = Goal - MyPos;
+                        to.Y = 0f;
+                        if (to.LengthSquared() > 0.01f)
+                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        if (wish.LengthSquared() < 0.0001f) jumpNow = true;
+                    }
+
+                    float campDist = CampSet ? CampDist() : 999f;
+                    float campDy = CampSet ? MathF.Abs(MyPos.Y - CampPos.Y) : 0f;
+                    bool atPost = CampSet && HasGoal
+                        ? HorizontalDist(MyPos, Goal) < 1.5f && MathF.Abs(MyPos.Y - Goal.Y) < 1.2f
+                        : campDist < 3.2f && campDy < 1.2f;
+                    if (atPost)
+                    {
+                        if (CampSet && !CampReached)
+                        {
+                            CampReached = true;
+                            Console.WriteLine($"[{Name}] camp reached ({CampPos.X:F1},{CampPos.Y:F1},{CampPos.Z:F1}) at y={MyPos.Y:F1}");
+                        }
+                        // On the spot: stop pacing, watch the approach.
+                        wish = Vector3.Zero;
+                        GoalAt = now;
+                        if (hasThreat)
+                        {
+                            float ty = MathF.Atan2(threat.X - MyPos.X, threat.Z - MyPos.Z) * Rad2Deg;
+                            if (!hasVisible) Yaw = MoveAngle(Yaw, ty, 150f * dt);
+                        }
+                        else if (now >= NextScanAt)
+                        {
+                            NextScanAt = now + 2.4f + (float)Rng.NextDouble() * 2.8f;
+                            ScanYaw = Yaw + ((float)Rng.NextDouble() - 0.5f) * 110f;
+                        }
+                        if (!hasVisible && !hasThreat) Yaw = MoveAngle(Yaw, ScanYaw, 55f * dt);
+
+                        // Shift to another point inside the spot now and then
+                        // instead of standing frozen for the whole round.
+                        if (now >= NextPeekAt && !hasVisible)
+                        {
+                            NextPeekAt = now + 3.2f + (float)Rng.NextDouble() * 4f;
+                            if (Nav != null)
+                            {
+                                Vector3 jitter = new(
+                                    ((float)Rng.NextDouble() - 0.5f) * 3.2f, 0f,
+                                    ((float)Rng.NextDouble() - 0.5f) * 3.2f);
+                                int guard = Nav.NearestNode(CampPos + jitter, 2.6f, 1.6f);
+                                if (guard >= 0)
+                                {
+                                    Vector3 gp = Nav.Nodes[guard].Pos;
+                                    if (SetPath(gp, now, true))
+                                    {
+                                        Goal = gp;
+                                        GoalAt = now;
+                                        HasGoal = true;
+                                        DefenseGoal = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (CampSet && !CampReached && !PathClimbing &&
+                             campDist < 4.5f && campDy > 1.6f)
+                    {
+                        // Standing on the floor under the hold spot and the
+                        // route ends there: this camp cannot be entered from
+                        // this side. Drop it instead of staring at the wall.
+                        BadCamps.Add(CampNode);
+                        Console.WriteLine($"[{Name}] camp unreachable below node={CampNode} dy={campDy:F1}");
+                        CampSet = false;
+                        CampRank = -1;
+                        CampNode = -1;
+                        CampReached = false;
+                        NextCampTryAt = 0f;
+                        HasGoal = false;
+                        DefenseGoal = false;
                     }
                 }
             }
@@ -1140,8 +1411,10 @@ public static class Bot
                 }
                 else if (Move)
                 {
-                    if (!HasGoal || now - GoalAt > 16f || HorizontalDist(MyPos, Goal) < 1.6f)
-                        TrySetRoamPath(now);
+                    if (!HasGoal || now - GoalAt > 12f || HorizontalDist(MyPos, Goal) < 2.0f)
+                    {
+                        if (!TrySetCampHuntPath(now) && !TrySetRoamPath(now)) TryPickGoal(now);
+                    }
 
                     if (FollowPath(now, out wish, out bool pathJump))
                     {
@@ -1198,6 +1471,44 @@ public static class Bot
                     sprint = true;
                 }
             }
+            else if (tdm && TryNearestOpponent(400f, out Vector3 enemyPos, out float enemyDist))
+            {
+                // TDM bots must look for fights. The snapshots carry every
+                // player position, so without a line of sight they head for
+                // the nearest enemy instead of hiding in a random corner.
+                if (now >= NextRepathAt || !HasGoal ||
+                    HorizontalDist(Goal, enemyPos) > 10f || now - GoalAt > 6f)
+                {
+                    NextRepathAt = now + 2.2f + (float)Rng.NextDouble() * 1.2f;
+                    if (!TrySetChasePath(now, enemyPos))
+                    {
+                        HasGoal = false;
+                        // No route to the enemy: take a real navmesh route
+                        // instead of walking into the nearest wall.
+                        if (!TrySetAdvancePath(now, enemyPos) && Nav == null) TryPickGoal(now);
+                    }
+                }
+
+                if (FollowPath(now, out wish, out bool pathJump))
+                {
+                    if (pathJump) jumpNow = true;
+                }
+                else if (HasGoal)
+                {
+                    Vector3 to = Goal - MyPos;
+                    to.Y = 0f;
+                    if (to.LengthSquared() > 0.01f)
+                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                }
+                else
+                {
+                    Vector3 to = enemyPos - MyPos;
+                    to.Y = 0f;
+                    if (to.LengthSquared() > 0.01f)
+                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                }
+                sprint = enemyDist > 12f;
+            }
             else if (Move)
             {
                 if (!HasGoal || now - GoalAt > 20f || HorizontalDist(MyPos, Goal) < 1.6f)
@@ -1223,7 +1534,6 @@ public static class Bot
             // a survivor with a visible zombie: that one kites and shoots.
             // TDM bots used to skip this branch entirely and stared at the
             // horizon while strafing sideways.
-            bool tdm = !survivor && !zombie;
             if ((survivor || zombie || tdm) && wish.LengthSquared() > 0.01f)
             {
                 bool faceTarget = (zombie && hasVisible && threatDist < 3.6f) ||
@@ -1242,10 +1552,10 @@ public static class Bot
                 if (hasVisible)
                 {
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
-                    Yaw = MoveAngle(Yaw, targetYaw, 320f * dt);
-                    Pitch = MoveValue(Pitch, visiblePitch, 240f * dt);
+                    Yaw = MoveAngle(Yaw, targetYaw, 420f * dt);
+                    Pitch = MoveValue(Pitch, visiblePitch, 340f * dt);
                     float err = MathF.Abs(AngleDelta(Yaw, targetYaw)) + MathF.Abs(Pitch - visiblePitch);
-                    fireNow = UpdateBurst(now, err, 10f + (1f - AimSkill) * 6f, ReactionTime + 0.12f);
+                    fireNow = UpdateBurst(now, err, 9f + (1f - AimSkill) * 6f, ReactionTime + 0.1f);
                 }
                 else if (!hasThreat)
                 {
@@ -1259,8 +1569,8 @@ public static class Bot
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
                     if (threatDist < 4.2f)
                     {
-                        Yaw = MoveAngle(Yaw, targetYaw, 360f * dt);
-                        Pitch = MoveValue(Pitch, visiblePitch, 260f * dt);
+                        Yaw = MoveAngle(Yaw, targetYaw, 460f * dt);
+                        Pitch = MoveValue(Pitch, visiblePitch, 380f * dt);
                     }
                     float angle = MathF.Abs(AngleDelta(Yaw, targetYaw));
                     float vdiff = MathF.Abs(visiblePos.Y + 1.0f - MyPos.Y);
@@ -1273,13 +1583,15 @@ public static class Bot
             }
             else if (hasVisible)
             {
-                // Human-like tracking: slower turn, reaction delay and an aim
+                // Human-like tracking: fast turn, short reaction and an aim
                 // cone that tightens with skill instead of an instant lock.
-                float turnRate = 190f + AimSkill * 110f;
-                Yaw = MoveAngle(Yaw, visibleYaw + AimJitterYaw, turnRate * dt);
-                Pitch = MoveValue(Pitch, visiblePitch + AimJitterPitch, (170f + AimSkill * 80f) * dt);
-                float err = MathF.Abs(AngleDelta(Yaw, visibleYaw)) + MathF.Abs(Pitch - visiblePitch);
-                float threshold = 7.5f + (1f - AimSkill) * 7f;
+                float turnRate = 900f + AimSkill * 400f;
+                float aimYaw = visibleYaw + AimJitterYaw;
+                float aimPitch = visiblePitch + AimJitterPitch;
+                Yaw = MoveAngle(Yaw, aimYaw, turnRate * dt);
+                Pitch = MoveValue(Pitch, aimPitch, (700f + AimSkill * 300f) * dt);
+                float err = MathF.Abs(AngleDelta(Yaw, aimYaw)) + MathF.Abs(Pitch - aimPitch);
+                float threshold = 6f + (1f - AimSkill) * 5f;
                 fireNow = UpdateBurst(now, err, threshold, ReactionTime);
             }
             else if (tdm)
@@ -1296,6 +1608,19 @@ public static class Bot
                     Yaw = MoveAngle(Yaw, ScanYaw, 45f * dt);
                 }
                 Pitch = MoveValue(Pitch, 0f, 55f * dt);
+            }
+
+            // Perceived reaction: time from first sight of a new enemy to the
+            // first shot. This is what the player actually feels, including
+            // aim settling and the AI tick granularity.
+            if (hasVisible && fireNow && !ShotLogged && now >= AcquiredAt)
+            {
+                ShotLogged = true;
+                double ms = (now - AcquiredAt) * 1000.0;
+                ReactMs += ms;
+                ReactCount++;
+                if (ReactCount % 50 == 1)
+                    Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2}");
             }
 
             // Climb links: pitch at the landing node and let the free-fly
@@ -1346,7 +1671,8 @@ public static class Bot
                 {
                     Stuck = 0;
                     StuckEvents++;
-                    JumpQueued = true;
+                    if (StuckEvents % 50 == 1)
+                        Console.WriteLine($"[stuck] {Name} map={Map?.Key ?? "?"} at=({MyPos.X:F1},{MyPos.Y:F1},{MyPos.Z:F1}) goal=({Goal.X:F1},{Goal.Y:F1},{Goal.Z:F1}) path={Path.Count - PathIndex} camp={CampSet} def={DefenseGoal}");
                     StrafeDir = -StrafeDir;
                     Path.Clear();
                     PathJumps.Clear();
@@ -1354,6 +1680,34 @@ public static class Bot
                     PathIndex = 0;
                     JumpIndex = -1;
                     NextRepathAt = 0f;
+
+                    // Stuck on the way into the hold spot: this camp is not
+                    // reachable for this bot. Blacklist it for the map and
+                    // move to the next candidate instead of grinding the wall.
+                    float stuckCampDist = CampSet ? CampDist() : 999f;
+                    if (DefenseGoal && CampSet && CampNode >= 0 &&
+                        stuckCampDist > 0.5f && stuckCampDist < 6f)
+                    {
+                        BadCamps.Add(CampNode);
+                        Console.WriteLine($"[{Name}] camp unreachable node={CampNode} dist={stuckCampDist:F1}");
+                        CampSet = false;
+                        CampRank = -1;
+                        CampNode = -1;
+                        CampReached = false;
+                        NextCampTryAt = 0f;
+                        HasGoal = false;
+                        DefenseGoal = false;
+                    }
+                    else if (!CampSet && HasGoal &&
+                             HorizontalDist(MyPos, Goal) < 2.5f &&
+                             MathF.Abs(MyPos.Y - Goal.Y) < 1.0f)
+                    {
+                        // The last couple of metres are blocked by a prop or
+                        // railing. Treat the point as reached and pick a new
+                        // objective instead of headbutting it.
+                        HasGoal = false;
+                        GoalAt = 0f;
+                    }
 
                     // Keep the current objective: a chase or a flee goal is
                     // still valid, the route to it was not.
@@ -1372,8 +1726,24 @@ public static class Bot
                 }
             }
 
-            bool jump = jumpNow || JumpQueued;
-            JumpQueued = false;
+            OutWish = wish;
+            OutFire = fireNow;
+            if (jumpNow || JumpQueued)
+            {
+                OutJump = true;
+                JumpQueued = false;
+            }
+        }
+
+        /// <summary>Sends the cached control state at 30 Hz. Pathfinding and
+        /// target scanning run on a slower clock, so a heavy AI tick cannot
+        /// starve the server's AFK check.</summary>
+        private void SendInput(float now)
+        {
+            if (Peer == null || !Joined) return;
+
+            bool jump = OutJump;
+            OutJump = false;
             if (jump)
             {
                 Jumps++;
@@ -1383,14 +1753,15 @@ public static class Bot
             float yawRad = Yaw * MathF.PI / 180f;
             Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
             Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
-            float mx = Vector3.Dot(wish, right);
-            float mz = Vector3.Dot(wish, forward);
+            float mx = Vector3.Dot(OutWish, right);
+            float mz = Vector3.Dot(OutWish, forward);
 
             byte buttons = 0;
-            if (fireNow) buttons |= Protocol.BtnFire;
+            if (OutFire) buttons |= Protocol.BtnFire;
             if (jump) buttons |= Protocol.BtnJump;
 
             Seq++;
+            Inputs++;
             NetDataWriter w = new();
             w.Put(Protocol.CInput);
             w.Put(Seq);
@@ -1399,7 +1770,7 @@ public static class Bot
             w.Put(Yaw);
             w.Put(Pitch);
             w.Put(buttons);
-            Peer!.Send(w, DeliveryMethod.Unreliable);
+            Peer.Send(w, DeliveryMethod.Unreliable);
         }
 
         private bool UpdateBurst(float now, float err, float threshold, float reaction)
@@ -1536,12 +1907,43 @@ public static class Bot
             return TrySetClimbPath(now, target);
         }
 
+        /// <summary>Greedy step along the navmesh toward a target when the
+        /// full route is unavailable. Keeps bots advancing cover to cover
+        /// instead of standing at the base and pushing into a wall.</summary>
+        private bool TrySetAdvancePath(float now, Vector3 target)
+        {
+            if (Nav == null || Nav.Nodes.Length == 0) return false;
+            float current = HorizontalDist(MyPos, target);
+            int best = -1;
+            float bestDist = current;
+            foreach (int i in Nav.NearestNodes(MyPos, 16f, 4f, 32))
+            {
+                Vector3 p = Nav.Nodes[i].Pos;
+                float d = HorizontalDist(p, target);
+                if (d < bestDist - 1.5f)
+                {
+                    bestDist = d;
+                    best = i;
+                }
+            }
+            if (best < 0) return false;
+
+            Vector3 goal = Nav.Nodes[best].Pos;
+            if (!SetPath(goal, now, true)) return false;
+            Goal = goal;
+            GoalAt = now;
+            HasGoal = true;
+            DefenseGoal = false;
+            GoalIsClimb = goal.Y > MyPos.Y + 0.4f;
+            return true;
+        }
+
         private bool TrySetClimbPath(float now, Vector3 target)
         {
             if (Nav == null || Nav.Nodes.Length == 0) return false;
 
             List<(int Index, float Score)> candidates = new();
-            for (int i = 0; i < Nav.Nodes.Length; i++)
+            foreach (int i in Nav.NearestNodes(target, 5.5f, 4.0f, 32))
             {
                 Vector3 p = Nav.Nodes[i].Pos;
                 float hd = HorizontalDist(p, target);
@@ -1567,7 +1969,7 @@ public static class Bot
 
             // No route to the target's level: at least get onto a nearby higher ledge.
             List<(int Index, float Score)> higher = new();
-            for (int i = 0; i < Nav.Nodes.Length; i++)
+            foreach (int i in Nav.NearestNodes(MyPos, 7f, 6f, 24))
             {
                 Vector3 p = Nav.Nodes[i].Pos;
                 if (p.Y < MyPos.Y + 0.5f) continue;
@@ -1598,6 +2000,23 @@ public static class Bot
             foreach (KeyValuePair<int, (Vector3 Pos, byte Team, bool Alive)> kv in Targets)
             {
                 if (kv.Key == MyId || !kv.Value.Alive || kv.Value.Team != team) continue;
+                float d = HorizontalDist(MyPos, kv.Value.Pos);
+                if (d > maxDist || d >= distance) continue;
+                distance = d;
+                position = kv.Value.Pos;
+            }
+            return distance < float.MaxValue;
+        }
+
+        /// <summary>Nearest alive player on the other team, seen or not.</summary>
+        private bool TryNearestOpponent(float maxDist, out Vector3 position, out float distance)
+        {
+            position = Vector3.Zero;
+            distance = float.MaxValue;
+            foreach (KeyValuePair<int, (Vector3 Pos, byte Team, bool Alive)> kv in Targets)
+            {
+                if (kv.Key == MyId || !kv.Value.Alive) continue;
+                if (kv.Value.Team == MyTeam || kv.Value.Team == 0) continue;
                 float d = HorizontalDist(MyPos, kv.Value.Pos);
                 if (d > maxDist || d >= distance) continue;
                 distance = d;
@@ -2136,7 +2555,8 @@ public static class Bot
                 if (queue.Count == 0) break;
                 string name = queue.Dequeue();
                 if (used.Contains(name)) continue;
-                if (!_shared.Maps.TryGetValue(name, out MapData? map)) continue;
+                string key = mode == (byte)GameMode.Zombie ? name + "#zombie" : name;
+                if (!_shared.Maps.TryGetValue(key, out MapData? map)) continue;
                 _lastPickedMap = name;
                 return map;
             }
@@ -2145,15 +2565,19 @@ public static class Bot
             // map we picked last time so the same room is not recreated twice.
             List<string> fallback = new();
             foreach (string name in names)
+            {
+                string key = mode == (byte)GameMode.Zombie ? name + "#zombie" : name;
                 if (!name.Equals(_lastPickedMap, StringComparison.OrdinalIgnoreCase) &&
-                    _shared.Maps.ContainsKey(name))
+                    _shared.Maps.ContainsKey(key))
                     fallback.Add(name);
+            }
             if (fallback.Count == 0) fallback.AddRange(names);
             if (fallback.Count == 0) return null;
 
             string pick = fallback[_rng.Next(fallback.Count)];
             _lastPickedMap = pick;
-            return _shared.Maps.TryGetValue(pick, out MapData? chosen) ? chosen : null;
+            string pickKey = mode == (byte)GameMode.Zombie ? pick + "#zombie" : pick;
+            return _shared.Maps.TryGetValue(pickKey, out MapData? chosen) ? chosen : null;
         }
 
         private void RefillQueue(Queue<string> queue, IReadOnlyList<string> names)
@@ -2162,9 +2586,11 @@ public static class Bot
             List<string> preferred = new();
             List<string> reserved = new();
 
+            bool zombieQueue = queue == _zombieQueue;
             foreach (string name in names)
             {
-                if (!_shared.Maps.ContainsKey(name)) continue;
+                string key = zombieQueue ? name + "#zombie" : name;
+                if (!_shared.Maps.ContainsKey(key)) continue;
                 if (preferred.Contains(name, StringComparer.OrdinalIgnoreCase) ||
                     reserved.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
                 if (queue == _tdmQueue && zombieMaps.Contains(name)) reserved.Add(name);
@@ -2259,16 +2685,16 @@ public static class Bot
         private void WarmNavs()
         {
             MapRules rules = _shared.Rules ?? MapRules.Default;
-            HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
-            foreach (string name in rules.Tdm) names.Add(name);
-            foreach (string name in rules.Zombie) names.Add(name);
+            List<string> keys = new();
+            foreach (string name in rules.Tdm) keys.Add(name);
+            foreach (string name in rules.Zombie) keys.Add(name + "#zombie");
 
             List<MapData> maps = new();
             HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-            foreach (string name in names)
+            foreach (string key in keys)
             {
-                if (!_shared.Maps.TryGetValue(name, out MapData? map)) continue;
-                if (seen.Add(map.Name)) maps.Add(map);
+                if (!_shared.Maps.TryGetValue(key, out MapData? map)) continue;
+                if (seen.Add(map.Key)) maps.Add(map);
             }
 
             Console.WriteLine($"[bots] warming {maps.Count} navmeshes");
@@ -2276,7 +2702,7 @@ public static class Bot
             Parallel.ForEach(maps, map =>
             {
                 NavMesh nav = NavMesh.LoadOrBuild(map);
-                lock (_shared.Navs) _shared.Navs[map.Name] = nav;
+                lock (_shared.Navs) _shared.Navs[map.Key] = nav;
             });
             Console.WriteLine($"[bots] navmeshes ready in {Environment.TickCount64 - started} ms");
         }
@@ -2300,7 +2726,9 @@ public static class Bot
                 {
                     nextStatus = now + 5f;
                     int connected = 0, joined = 0;
-                    int moved = 0, jumps = 0, stuck = 0;
+                    int moved = 0, jumps = 0, stuck = 0, inputs = 0, aiCalls = 0;
+                    double aiMs = 0, reactMs = 0;
+                    long reactCount = 0;
                     float travel = 0f;
                     foreach (BotClient bot in _clients)
                     {
@@ -2311,10 +2739,15 @@ public static class Bot
                         travel += bot.Traveled;
                         jumps += bot.Jumps;
                         stuck += bot.StuckEvents;
+                        inputs += bot.Inputs;
+                        aiMs += bot.AiMs;
+                        aiCalls += bot.AiCalls;
+                        reactMs += bot.ReactMs;
+                        reactCount += bot.ReactCount;
                     }
                     _connected = connected;
                     _joined = joined;
-                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck}");
+                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount}");
                 }
 
                 Thread.Sleep(10);

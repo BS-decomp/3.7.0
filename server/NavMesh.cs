@@ -42,9 +42,27 @@ public sealed class NavMesh
         public bool Jump => Kind == LinkKind.Jump;
     }
 
+    /// <summary>
+    /// A defensible position mined from the geometry: a corner, a room with a
+    /// narrow entrance or a raised platform with cover and a few sight lines.
+    /// Zombie-mode survivors hold camps instead of wandering the whole map.
+    /// </summary>
+    public struct CampSpot
+    {
+        public int Node;
+        public float Score;
+        public float Cover;
+        public float Open;
+        public float Height;
+    }
+
     public Node[] Nodes = Array.Empty<Node>();
+    public CampSpot[] Camps = Array.Empty<CampSpot>();
 
     private readonly Dictionary<(int X, int Z), List<int>> _byXZ = new();
+    private Dictionary<long, List<int>>? _grid;
+    private int[]? _comp;
+    private const float GridCell = 3.0f;
     private float[] _g = Array.Empty<float>();
     private int[] _came = Array.Empty<int>();
     private LinkKind[] _cameKind = Array.Empty<LinkKind>();
@@ -53,13 +71,14 @@ public sealed class NavMesh
     private int _query;
     private MapData? _map;
 
-    private const float Step = 0.8f;
-    private const float MaxStepUp = 0.45f;
+    private const float Step = 0.65f;
+    private const float AgentRadius = 0.42f;
+    private const float MaxStepUp = 0.30f;
     private const float MaxJumpUp = 1.38f;
     private const float MaxJumpDist = 2.7f;
     private const float MaxDrop = 6f;
-    private const int CacheVersion = 4;
-    private const string CacheMagic = "VLNAV004";
+    private const int CacheVersion = 8;
+    private const string CacheMagic = "VLNAV006";
 
     /// <summary>
     /// Navmeshes take seconds to build on the big maps. Keep a cache next to
@@ -132,7 +151,23 @@ public sealed class NavMesh
                 }
                 nodes[i] = node;
             }
-            return new NavMesh { Nodes = nodes, _map = map };
+
+            int campCount = br.ReadInt32();
+            if (campCount < 0 || campCount > 100_000) return null;
+            CampSpot[] camps = new CampSpot[campCount];
+            for (int i = 0; i < campCount; i++)
+            {
+                camps[i] = new CampSpot
+                {
+                    Node = br.ReadInt32(),
+                    Score = br.ReadSingle(),
+                    Cover = br.ReadSingle(),
+                    Open = br.ReadSingle(),
+                    Height = br.ReadSingle()
+                };
+                if (camps[i].Node < 0 || camps[i].Node >= count) return null;
+            }
+            return new NavMesh { Nodes = nodes, Camps = camps, _map = map };
         }
         catch
         {
@@ -164,6 +199,16 @@ public sealed class NavMesh
                     bw.Write(link.Cost);
                     bw.Write(link.Aux);
                 }
+            }
+
+            bw.Write(nav.Camps.Length);
+            foreach (CampSpot camp in nav.Camps)
+            {
+                bw.Write(camp.Node);
+                bw.Write(camp.Score);
+                bw.Write(camp.Cover);
+                bw.Write(camp.Open);
+                bw.Write(camp.Height);
             }
         }
         File.Move(tmp, path, true);
@@ -203,7 +248,7 @@ public sealed class NavMesh
                     if (index.ContainsKey(key)) continue;
 
                     Vector3 pos = new(x, y + 0.02f, z);
-                    if (!Collision.TryFit(map, ref pos, cache, 0.14f)) continue;
+                    if (!Collision.TryFit(map, ref pos, cache, 0.30f, AgentRadius)) continue;
                     if (!map.TryGroundHeight(pos, 0.12f, 0.5f, out float ground)) continue;
                     if (MathF.Abs(ground - y) > 0.26f) continue;
 
@@ -289,7 +334,11 @@ public sealed class NavMesh
                         }
                         else if (drop)
                         {
-                            // walking off a ledge; gravity does the rest
+                            // Walking off a ledge. A railing or a wall at the
+                            // edge makes this drop impossible, yet the old
+                            // builder happily linked straight through it and
+                            // bots spent whole rounds grinding the railing.
+                            if (!DropClear(map, a.Pos, b.Pos, hd)) continue;
                         }
                         else
                         {
@@ -300,14 +349,30 @@ public sealed class NavMesh
                         LinkKind kind = jump ? LinkKind.Jump : drop ? LinkKind.Drop : LinkKind.Walk;
                         a.Links.Add(new Link(j, kind, cost));
 
-                        bool reverseJump = jump && !walk && dy >= -0.35f && dy <= 0.35f;
-                        b.Links.Add(new Link(i, reverseJump ? LinkKind.Jump : LinkKind.Walk, cost));
+                        if (jump)
+                        {
+                            bool reverseJump = !walk && dy >= -0.35f && dy <= 0.35f;
+                            b.Links.Add(new Link(i, reverseJump ? LinkKind.Jump : LinkKind.Walk, cost));
+                        }
+                        else if (drop)
+                        {
+                            // There is no walking back up a ledge. Only a
+                            // genuine jump can return, and only if it fits.
+                            if (-dy <= MaxJumpUp && hd <= MaxJumpDist &&
+                                JumpClear(map, b.Pos, a.Pos, cache))
+                                b.Links.Add(new Link(i, LinkKind.Jump, cost));
+                        }
+                        else
+                        {
+                            b.Links.Add(new Link(i, LinkKind.Walk, cost));
+                        }
                     }
                 }
             }
         }
 
         AddSpecialLinks(map, nav);
+        nav.Camps = MineCamps(map, nav);
         int teleportLinks = 0, climbLinks = 0;
         foreach (Node node in nav.Nodes)
         {
@@ -317,8 +382,141 @@ public sealed class NavMesh
                 else if (link.Kind == LinkKind.Climb) climbLinks++;
             }
         }
-        Console.WriteLine($"nav build {map.Name}: {nav.Nodes.Length} nodes, {teleportLinks} teleport links, {climbLinks} climb links");
+        Console.WriteLine($"nav build {map.Name}: {nav.Nodes.Length} nodes, {teleportLinks} teleport links, {climbLinks} climb links, {nav.Camps.Length} camps");
+        if (nav.Camps.Length > 0)
+        {
+            NavMesh.CampSpot top = nav.Camps[0];
+            Vector3 p = nav.Nodes[top.Node].Pos;
+            Console.WriteLine($"camp {map.Key}: ({p.X:F1},{p.Y:F1},{p.Z:F1}) score={top.Score:F1} " +
+                              $"cover={top.Cover:F2} open={top.Open:F2} height={top.Height:F1}");
+        }
         return nav;
+    }
+
+    /// <summary>
+    /// Scores every few metres of the navmesh for how good a hold spot it is:
+    /// some cover on the sides, a few open sight lines, a raised floor and a
+    /// small number of entrances (so a corner beats the middle of a hall).
+    /// The best spots, kept apart from each other, become survivor camps.
+    /// </summary>
+    private static CampSpot[] MineCamps(MapData map, NavMesh nav)
+    {
+        Node[] nodes = nav.Nodes;
+        if (nodes.Length == 0) return Array.Empty<CampSpot>();
+
+        // A camp must sit on the real navmesh, not on a decorative sliver:
+        // the old code picked tiny isolated roof fragments and every survivor
+        // pathed to the floor underneath them.
+        int[] parent = new int[nodes.Length];
+        for (int i = 0; i < parent.Length; i++) parent[i] = i;
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+        void Union(int a, int b)
+        {
+            a = Find(a);
+            b = Find(b);
+            if (a != b) parent[b] = a;
+        }
+        for (int i = 0; i < nodes.Length; i++)
+            foreach (Link link in nodes[i].Links) Union(i, link.To);
+        int[] compSize = new int[nodes.Length];
+        for (int i = 0; i < nodes.Length; i++) compSize[Find(i)]++;
+        int minComp = 200;
+
+        int stride = nodes.Length > 9000 ? 3 : nodes.Length > 5000 ? 2 : 1;
+        int cellRadius = (int)MathF.Ceiling(9f / Step);
+        List<CampSpot> candidates = new(nodes.Length / stride + 8);
+
+        for (int i = 0; i < nodes.Length; i += stride)
+        {
+            if (compSize[Find(i)] < minComp) continue;
+            Vector3 pos = nodes[i].Pos;
+            int degree = 0;
+            foreach (Link link in nodes[i].Links)
+                if (link.Kind != LinkKind.Teleport && link.Kind != LinkKind.Climb) degree++;
+            if (degree < 2 || degree > 11) continue;
+
+            Vector3 eye = pos + new Vector3(0f, 1.15f, 0f);
+            int cover = 0, open = 0;
+            for (int d = 0; d < 12; d++)
+            {
+                float a = d * (MathF.PI / 6f);
+                Vector3 dir = new(MathF.Sin(a), 0f, MathF.Cos(a));
+                if (map.Bvh.Raycast(eye, dir, 16f, out float hit, out _))
+                {
+                    if (hit < 4.5f) cover++;
+                }
+                else open++;
+            }
+
+            int cx = (int)MathF.Round(pos.X / Step);
+            int cz = (int)MathF.Round(pos.Z / Step);
+            float sumY = 0f;
+            int nearby = 0, space = 0;
+            for (int dx = -cellRadius; dx <= cellRadius; dx++)
+            {
+                for (int dz = -cellRadius; dz <= cellRadius; dz++)
+                {
+                    if (!nav._byXZ.TryGetValue((cx + dx, cz + dz), out List<int>? list)) continue;
+                    foreach (int j in list)
+                    {
+                        if (j == i) continue;
+                        Vector3 q = nodes[j].Pos;
+                        float ddx = q.X - pos.X, ddz = q.Z - pos.Z;
+                        float hd2 = ddx * ddx + ddz * ddz;
+                        if (hd2 > 81f) continue;
+                        sumY += q.Y;
+                        nearby++;
+                        if (hd2 <= 6.25f && MathF.Abs(q.Y - pos.Y) < 1.2f) space++;
+                    }
+                }
+            }
+
+            float height = nearby > 0 ? pos.Y - sumY / nearby : 0f;
+            float coverFrac = cover / 12f;
+            float openFrac = open / 12f;
+
+            float coverScore = 4.5f * MathF.Exp(-MathF.Pow((coverFrac - 0.30f) / 0.18f, 2f));
+            float openScore = 3.0f * Math.Clamp((openFrac - 0.22f) / 0.55f, 0f, 1f);
+            float heightScore = Math.Clamp(height, -3f, 10f) * 1.1f;
+            float chokeScore = degree <= 2 ? 2.5f : degree <= 4 ? 1.2f : degree <= 6 ? 0f : -2f;
+            float spaceScore = space >= 2 ? (space <= 14 ? 1.5f : 0.4f) : -1.2f;
+            float shapePenalty = coverFrac > 0.75f ? -2.5f : 0f;
+            float exposedPenalty = coverFrac < 0.12f ? -2.0f : 0f;
+            float score = coverScore + openScore + heightScore + chokeScore + spaceScore + shapePenalty + exposedPenalty;
+
+            candidates.Add(new CampSpot { Node = i, Score = score, Cover = coverFrac, Open = openFrac, Height = height });
+        }
+
+        candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+        List<CampSpot> picked = new(64);
+        foreach (CampSpot c in candidates)
+        {
+            if (c.Score < 2.4f) break;
+            Vector3 p = nodes[c.Node].Pos;
+            bool tooClose = false;
+            foreach (CampSpot q in picked)
+            {
+                Vector3 o = nodes[q.Node].Pos;
+                float dx = p.X - o.X, dz = p.Z - o.Z;
+                if (dx * dx + dz * dz < 64f && MathF.Abs(p.Y - o.Y) < 4f)
+                {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+            picked.Add(c);
+            if (picked.Count >= 64) break;
+        }
+        return picked.ToArray();
     }
 
     /// <summary>
@@ -482,26 +680,167 @@ public sealed class NavMesh
         kinds?.Clear();
         if (Nodes.Length == 0) return false;
 
-        List<int> starts = NearestNodes(from, 3.2f, 2.2f, 2);
-        if (starts.Count == 0) starts = NearestNodes(from, 6.0f, 4.0f, 2);
-        if (starts.Count == 0) return false;
-
-        List<int> goals = NearestNodes(to, 5.0f, 2.8f, 8);
-        if (goals.Count == 0) goals = NearestNodes(to, 7.0f, 5.0f, 8);
-        if (goals.Count == 0) return false;
-
-        foreach (int start in starts)
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        List<int> starts = NearestNodes(from, 4.5f, 2.8f, 2);
+        if (starts.Count == 0) starts = NearestNodes(from, 7.0f, 5.0f, 2);
+        if (starts.Count == 0)
         {
-            foreach (int goal in goals)
+            FailStart++;
+            return false;
+        }
+
+        List<int> goals = NearestNodes(to, 6.0f, 3.2f, 8);
+        if (goals.Count == 0) goals = NearestNodes(to, 8.0f, 5.5f, 8);
+        if (goals.Count == 0)
+        {
+            FailGoal++;
+            return false;
+        }
+        DiagNearMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        EnsureComponents();
+
+        bool compFail = false;
+        if (Search(starts, goals, ref compFail)) return true;
+
+        if (compFail)
+        {
+            // The closest nodes can be on the wrong side of a wall or on a
+            // different floor. Widen the goal search before giving up.
+            List<int> wide = NearestNodes(to, 14f, 6f, 16);
+            if (wide.Count > 0 && Search(starts, wide, ref compFail)) return true;
+            FailComp++;
+        }
+        return false;
+
+        bool Search(List<int> startList, List<int> goalList, ref bool anyCompFail)
+        {
+            foreach (int start in startList)
             {
-                if (TryAStar(start, goal, out List<int> seq, out List<LinkKind> seqKind))
+                int sc = _comp![start];
+                foreach (int goal in goalList)
                 {
-                    BuildSmoothedPath(seq, seqKind, path, jumps, kinds);
-                    return path.Count > 0;
+                    // A* cannot connect different strongly connected
+                    // components; without this check a doomed query explored
+                    // the whole map (and with 8 goal candidates multiplied
+                    // the cost by 16).
+                    if (_comp[goal] != sc)
+                    {
+                        anyCompFail = true;
+                        continue;
+                    }
+
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    _capHit = false;
+                    bool ok = TryAStar(start, goal, out List<int> seq, out List<LinkKind> seqKind);
+                    DiagAstarMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    if (ok)
+                    {
+                        long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        BuildSmoothedPath(seq, seqKind, path, jumps, kinds);
+                        DiagSmoothMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t2) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        return path.Count > 0;
+                    }
+                    if (!_capHit) FailAstar++;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static double DiagNearMs, DiagAstarMs, DiagSmoothMs;
+    public static long FailStart, FailGoal, FailAstar, FailCap, FailComp;
+    private static bool _capHit;
+
+    /// <summary>Strongly connected components (Kosaraju) over the nav links.
+    /// Paths between different components are impossible, so reject them
+    /// immediately instead of burning a full-map A* expansion budget.</summary>
+    private void EnsureComponents()
+    {
+        if (_comp != null && _comp.Length == Nodes.Length) return;
+        int n = Nodes.Length;
+        int[] comp = new int[n];
+        if (n == 0) { _comp = comp; return; }
+
+        int[] start = new int[n + 1];
+        for (int i = 0; i < n; i++) start[i + 1] = start[i] + Nodes[i].Links.Count;
+        int m = start[n];
+        int[] adj = new int[m];
+        int[] rstart = new int[n + 1];
+        for (int i = 0; i < n; i++)
+            foreach (Link l in Nodes[i].Links) rstart[l.To + 1]++;
+        for (int i = 0; i < n; i++) rstart[i + 1] += rstart[i];
+        int[] radj = new int[m];
+        int[] fill = new int[n];
+        int[] rfill = new int[n];
+        for (int i = 0; i < n; i++)
+        {
+            foreach (Link l in Nodes[i].Links)
+            {
+                adj[start[i] + fill[i]++] = l.To;
+                radj[rstart[l.To] + rfill[l.To]++] = i;
+            }
+        }
+
+        int[] order = new int[n];
+        bool[] seen = new bool[n];
+        int[] stack = new int[n];
+        int[] edge = new int[n];
+        int oc = 0;
+        for (int s = 0; s < n; s++)
+        {
+            if (seen[s]) continue;
+            int top = 0;
+            stack[top] = s;
+            edge[top] = start[s];
+            top++;
+            seen[s] = true;
+            while (top > 0)
+            {
+                int cur = stack[top - 1];
+                int e = edge[top - 1];
+                if (e < start[cur + 1])
+                {
+                    edge[top - 1] = e + 1;
+                    int to = adj[e];
+                    if (!seen[to])
+                    {
+                        seen[to] = true;
+                        stack[top] = to;
+                        edge[top] = start[to];
+                        top++;
+                    }
+                }
+                else
+                {
+                    order[oc++] = cur;
+                    top--;
                 }
             }
         }
-        return false;
+
+        for (int i = 0; i < n; i++) comp[i] = -1;
+        int cid = 0;
+        for (int k = n - 1; k >= 0; k--)
+        {
+            int s = order[k];
+            if (comp[s] >= 0) continue;
+            int top = 0;
+            stack[top++] = s;
+            comp[s] = cid;
+            while (top > 0)
+            {
+                int cur = stack[--top];
+                for (int e = rstart[cur]; e < rstart[cur + 1]; e++)
+                {
+                    int to = radj[e];
+                    if (comp[to] >= 0) continue;
+                    comp[to] = cid;
+                    stack[top++] = to;
+                }
+            }
+            cid++;
+        }
+        _comp = comp;
     }
 
     private bool TryAStar(int start, int goal, out List<int> seq, out List<LinkKind> seqKind)
@@ -524,7 +863,12 @@ public sealed class NavMesh
             if (_closed[current] == _query) continue;
             _closed[current] = _query;
             if (current == goal) break;
-            if (++expanded > 20000) return false;
+            if (++expanded > Nodes.Length + 64)
+            {
+                FailCap++;
+                _capHit = true;
+                return false;
+            }
 
             foreach (Link link in Nodes[current].Links)
             {
@@ -588,38 +932,112 @@ public sealed class NavMesh
     private bool WalkLine(Vector3 a, Vector3 b)
     {
         if (_map == null) return true;
-        return GroundContinuous(_map, a, b, new List<int>());
+        List<int> cache = new();
+        if (!GroundContinuous(_map, a, b, cache)) return false;
+
+        // GroundContinuous samples only a few points. Check the whole segment
+        // with an agent-sized capsule so path smoothing cannot cut a corner
+        // through a thin wall or a door frame.
+        float dist = (b - a).Length();
+        int steps = Math.Max(2, (int)MathF.Ceiling(dist / 0.25f));
+        for (int i = 1; i < steps; i++)
+        {
+            Vector3 p = Vector3.Lerp(a, b, i / (float)steps);
+            if (!Collision.PointFree(_map, p, AgentRadius, cache)) return false;
+        }
+        return true;
     }
 
     /// <summary>Nearest node with a vertical penalty; best matches the caller's level.</summary>
+    public int ComponentAt(Vector3 pos)
+    {
+        int node = NearestNode(pos, 6.0f, 4.0f);
+        return node >= 0 ? ComponentOf(node) : -1;
+    }
+
+    public int ComponentOf(int node)
+    {
+        EnsureComponents();
+        return _comp != null && node >= 0 && node < _comp.Length ? _comp[node] : -1;
+    }
+
     public int NearestNode(Vector3 position, float maxDistance, float maxHeight)
     {
         List<int> list = NearestNodes(position, maxDistance, maxHeight, 1);
         return list.Count > 0 ? list[0] : -1;
     }
 
+    /// <summary>Nearest nodes, accelerated by a coarse 3D grid. The old scan
+    /// walked all 10-35k nodes on every path query, which is what starved the
+    /// bot thread once 100+ bots were online.</summary>
     public List<int> NearestNodes(Vector3 position, float maxDistance, float maxHeight, int count)
     {
         List<(int Index, float Score)> best = new(count + 1);
-        for (int i = 0; i < Nodes.Length; i++)
+        EnsureGrid();
+
+        int cx = (int)MathF.Floor(position.X / GridCell);
+        int cy = (int)MathF.Floor(position.Y / GridCell);
+        int cz = (int)MathF.Floor(position.Z / GridCell);
+        int rx = (int)MathF.Ceiling(maxDistance / GridCell);
+        int ry = (int)MathF.Ceiling(maxHeight / GridCell);
+
+        for (int ix = cx - rx; ix <= cx + rx; ix++)
         {
-            Vector3 node = Nodes[i].Pos;
-            float dy = MathF.Abs(node.Y - position.Y);
-            if (dy > maxHeight) continue;
-            float dx = node.X - position.X;
-            float dz = node.Z - position.Z;
-            float hd = MathF.Sqrt(dx * dx + dz * dz);
-            if (hd > maxDistance) continue;
-            float score = hd + dy * 2.4f;
-            if (best.Count == count && score >= best[^1].Score) continue;
-            int at = best.Count;
-            while (at > 0 && best[at - 1].Score > score) at--;
-            best.Insert(at, (i, score));
-            if (best.Count > count) best.RemoveAt(best.Count - 1);
+            for (int iy = cy - ry; iy <= cy + ry; iy++)
+            {
+                for (int iz = cz - rx; iz <= cz + rx; iz++)
+                {
+                    long key = GridKey(ix, iy, iz);
+                    if (_grid == null || !_grid.TryGetValue(key, out List<int>? list)) continue;
+                    foreach (int i in list)
+                    {
+                        Vector3 node = Nodes[i].Pos;
+                        float dy = MathF.Abs(node.Y - position.Y);
+                        if (dy > maxHeight) continue;
+                        float dx = node.X - position.X;
+                        float dz = node.Z - position.Z;
+                        float hd = MathF.Sqrt(dx * dx + dz * dz);
+                        if (hd > maxDistance) continue;
+                        float score = hd + dy * 2.4f;
+                        if (best.Count == count && score >= best[^1].Score) continue;
+                        int at = best.Count;
+                        while (at > 0 && best[at - 1].Score > score) at--;
+                        best.Insert(at, (i, score));
+                        if (best.Count > count) best.RemoveAt(best.Count - 1);
+                    }
+                }
+            }
         }
+
         List<int> result = new(best.Count);
         foreach ((int index, _) in best) result.Add(index);
         return result;
+    }
+
+    private void EnsureGrid()
+    {
+        if (_grid != null || Nodes.Length == 0) return;
+        _grid = new Dictionary<long, List<int>>(Nodes.Length);
+        for (int i = 0; i < Nodes.Length; i++)
+        {
+            Vector3 p = Nodes[i].Pos;
+            long key = GridKey(
+                (int)MathF.Floor(p.X / GridCell),
+                (int)MathF.Floor(p.Y / GridCell),
+                (int)MathF.Floor(p.Z / GridCell));
+            if (!_grid.TryGetValue(key, out List<int>? list))
+            {
+                list = new List<int>();
+                _grid[key] = list;
+            }
+            list.Add(i);
+        }
+    }
+
+    private static long GridKey(int x, int y, int z)
+    {
+        // Maps are far smaller than +/-4096 cells and the cell is 3 m.
+        return ((long)(x + 4096) << 26) | ((long)(y + 4096) << 13) | (long)(z + 4096);
     }
 
     public int RandomNode(Random rng) => Nodes.Length == 0 ? -1 : rng.Next(Nodes.Length);
@@ -714,13 +1132,30 @@ public sealed class NavMesh
             if (MathF.Abs(ground - expected) > 0.42f) return false;
 
             Vector3 probe = new(p.X, ground + 0.06f, p.Z);
-            if (!Collision.TryFit(map, ref probe, cache, 0.20f)) return false;
+            if (!Collision.PointFree(map, probe, AgentRadius, cache)) return false;
             if (map.Bvh.Raycast(probe + new Vector3(0f, 0.2f, 0f), Vector3.UnitY,
                     Collision.Height - 0.25f, out _, out _)) return false;
 
             // Make sure we did not just hit the top of a wall/roof far above the lower point.
             if (ground > top + 0.25f) return false;
         }
+        return true;
+    }
+
+    private static bool DropClear(MapData map, Vector3 a, Vector3 b, float horizontal)
+    {
+        Vector3 d = b - a;
+        d.Y = 0f;
+        float len = d.Length();
+        if (len < 0.05f) return false;
+        d /= len;
+        float reach = MathF.Min(horizontal, len) - 0.12f;
+        if (reach <= 0f) return true;
+
+        // Check the capsule at knee and head height: railings, glass and
+        // low walls must block a drop, not just the floor.
+        if (map.Bvh.Raycast(a + new Vector3(0f, 0.45f, 0f), d, reach, out _, out _)) return false;
+        if (map.Bvh.Raycast(a + new Vector3(0f, 1.35f, 0f), d, reach, out _, out _)) return false;
         return true;
     }
 
@@ -731,7 +1166,7 @@ public sealed class NavMesh
         {
             Vector3 p = Vector3.Lerp(a, b, k / 6f);
             Vector3 probe = new(p.X, top + 0.12f, p.Z);
-            if (!Collision.TryFit(map, ref probe, cache, 0.28f)) return false;
+            if (!Collision.PointFree(map, probe, AgentRadius, cache)) return false;
         }
 
         if (!map.TryGroundHeight(b, 0.20f, 0.55f, out float land)) return false;

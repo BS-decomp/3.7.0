@@ -1,9 +1,16 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using VlalStrike.Server;
 
 if (args.Length > 0 && args[0] == "--bot")
     return Bot.Run(args);
+
+if (args.Length > 0 && args[0] == "--navtest")
+    return NavTest(args.Length > 1 ? args[1] : "maps");
+
+if (args.Length > 0 && args[0] == "--probe")
+    return Probe(args);
 
 Config config = Config.Parse(args);
 Room.Verbose = config.Verbose;
@@ -90,3 +97,154 @@ bots?.Stop();
 server.Stop();
 Console.WriteLine("server stopped");
 return 0;
+
+// Measures the navmesh without running the game: builds the same grids the
+// bots use, asks for long random routes and checks every walked segment with
+// an agent-sized capsule. Paths that graze a wall show up as wall>0%.
+static int Probe(string[] args)
+{
+    if (args.Length < 9)
+    {
+        Console.WriteLine("usage: --probe <mapsdir> <mapkey> x y z tx ty tz");
+        return 1;
+    }
+
+    static float F(string s) => float.Parse(s, System.Globalization.CultureInfo.InvariantCulture);
+    string root = args[1];
+    string key = args[2];
+    Vector3 from = new(F(args[3]), F(args[4]), F(args[5]));
+    Vector3 to = new(F(args[6]), F(args[7]), F(args[8]));
+
+    Dictionary<string, MapData> maps = MapStore.LoadAll(root);
+    if (!maps.TryGetValue(key, out MapData? map))
+    {
+        Console.WriteLine($"map '{key}' not found; have {maps.Count}");
+        return 1;
+    }
+
+    NavMesh nav = NavMesh.LoadOrBuild(map);
+    Console.WriteLine($"map {key} nav={nav.Nodes.Length} tris={map.Solid.Length} min={map.Min} max={map.Max}");
+
+    List<int> cache = new();
+    Vector3 p = from;
+    Console.WriteLine($"fit at from: {Collision.TryFit(map, ref p, cache, 0.42f)} pos=({p.X:F2},{p.Y:F2},{p.Z:F2})");
+
+    List<Vector3> path = new();
+    List<bool> jumps = new();
+    List<byte> kinds = new();
+    bool ok = nav.FindPath(from, to, path, jumps, kinds);
+    Console.WriteLine($"path ok={ok} n={path.Count}");
+    for (int i = 0; i < Math.Min(path.Count, 40); i++)
+        Console.WriteLine($"  {i}: ({path[i].X:F2},{path[i].Y:F2},{path[i].Z:F2}) kind={kinds[i]} jump={jumps[i]}");
+
+    for (int a = 0; a < 16; a++)
+    {
+        float rad = a * MathF.PI / 8f;
+        Vector3 d = new(MathF.Sin(rad), 0f, MathF.Cos(rad));
+        bool low = map.Bvh.Raycast(from + new Vector3(0f, 0.38f, 0f), d, 2.2f, out _, out _);
+        bool high = map.Bvh.Raycast(from + new Vector3(0f, 1.05f, 0f), d, 2.2f, out _, out _);
+        Console.WriteLine($"  dir {a * 22.5f:F0}: lowBlocked={low} highBlocked={high}");
+    }
+
+    foreach (int i in nav.NearestNodes(from, 2.0f, 2.0f, 8))
+    {
+        Vector3 n = nav.Nodes[i].Pos;
+        Console.Write($"node {i} ({n.X:F2},{n.Y:F2},{n.Z:F2}) links:");
+        foreach (NavMesh.Link link in nav.Nodes[i].Links)
+        {
+            Vector3 q = nav.Nodes[link.To].Pos;
+            Console.Write($" {link.Kind}->{link.To}({q.X:F1},{q.Y:F1},{q.Z:F1})");
+        }
+        Console.WriteLine();
+    }
+    return 0;
+}
+
+static int NavTest(string root)
+{
+    Dictionary<string, MapData> maps = MapStore.LoadAll(root);
+    MapRules rules = MapRules.Load(Path.Combine(root, "modes.json"));
+    List<(MapData Map, string Key)> targets = new();
+    foreach (string name in rules.Tdm)
+    {
+        if (maps.TryGetValue(name, out MapData? map) && map.Variant == "default") targets.Add((map, name));
+    }
+    foreach (string name in rules.Zombie)
+    {
+        if (maps.TryGetValue(name + "#zombie", out MapData? map)) targets.Add((map, name + "#zombie"));
+    }
+
+    int totalPaths = 0, totalFailed = 0, totalSamples = 0, totalBlocked = 0;
+    foreach ((MapData map, string key) in targets)
+    {
+        NavMesh nav = NavMesh.LoadOrBuild(map);
+        if (nav.Nodes.Length < 10)
+        {
+            Console.WriteLine($"NAVTEST {key,-42} no nav nodes");
+            continue;
+        }
+
+        Random rng = new(key.GetHashCode() ^ 0x5f3759df);
+        int failed = 0, samples = 0, blocked = 0, chest = 0;
+        List<Vector3> path = new();
+        List<bool> jumps = new();
+        List<byte> kinds = new();
+        List<int> cache = new();
+
+        for (int t = 0; t < 300; t++)
+        {
+            int start = rng.Next(nav.Nodes.Length);
+            int goal = -1;
+            for (int tries = 0; tries < 40; tries++)
+            {
+                int cand = rng.Next(nav.Nodes.Length);
+                Vector3 a = nav.Nodes[start].Pos, b = nav.Nodes[cand].Pos;
+                float dx = a.X - b.X, dz = a.Z - b.Z;
+                if (dx * dx + dz * dz > 400f) { goal = cand; break; }
+            }
+            if (goal < 0) continue;
+
+            if (!nav.FindPath(nav.Nodes[start].Pos, nav.Nodes[goal].Pos, path, jumps, kinds))
+            {
+                failed++;
+                continue;
+            }
+
+            for (int i = 0; i + 1 < path.Count; i++)
+            {
+                // Jumps, drops, climbs and teleports leave the floor on purpose.
+                byte kind = kinds.Count > i + 1 ? kinds[i + 1] : (byte)0;
+                if (kind != 0) continue;
+
+                Vector3 a = path[i], b = path[i + 1];
+                float dist = Vector3.Distance(a, b);
+                Vector3 flat = b - a;
+                flat.Y = 0f;
+                if (flat.LengthSquared() > 0.0001f) flat = Vector3.Normalize(flat);
+                int steps = Math.Max(1, (int)MathF.Ceiling(dist / 0.30f));
+                for (int k = 0; k <= steps; k++)
+                {
+                    Vector3 p = Vector3.Lerp(a, b, k / (float)steps) + new Vector3(0f, 0.06f, 0f);
+                    samples++;
+                    if (!Collision.PointFree(map, p, 0.30f, cache)) blocked++;
+
+                    // Chest-height ray along the walk direction: a real wall
+                    // in the route, unlike a stair tread under the capsule.
+                    if (map.Bvh.Raycast(p + new Vector3(0f, 0.95f, 0f), flat, 0.55f, out _, out _)) chest++;
+                }
+            }
+        }
+
+        totalPaths += 300;
+        totalFailed += failed;
+        totalSamples += samples;
+        totalBlocked += blocked;
+        Console.WriteLine($"NAVTEST {key,-42} nodes={nav.Nodes.Length,6} camps={nav.Camps.Length,3} " +
+                          $"pathFail={failed,3} wall={(samples > 0 ? 100f * blocked / samples : 0f),6:F2}% " +
+                          $"chest={(samples > 0 ? 100f * chest / samples : 0f),6:F2}%");
+    }
+
+    Console.WriteLine($"NAVTEST TOTAL pathFail={totalFailed}/{totalPaths} " +
+                      $"wall={(totalSamples > 0 ? 100f * totalBlocked / totalSamples : 0f):F2}% samples={totalSamples}");
+    return 0;
+}
