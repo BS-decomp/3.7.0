@@ -19,6 +19,10 @@ public class UIPlayerStatisticsElement : MonoBehaviour
 
 	public PhotonPlayer PlayerInfo;
 
+	public NetClient.PlayerInfo NetInfo;
+
+	public bool IsLocal;
+
 	private vp_Timer.Handle Timer = new vp_Timer.Handle();
 
 	private Transform CacheTransform;
@@ -41,6 +45,26 @@ public class UIPlayerStatisticsElement : MonoBehaviour
 		{
 			Timer.Cancel();
 		}
+	}
+
+	public void SetData(NetClient.PlayerInfo info, bool isLocal)
+	{
+		NetInfo = info;
+		IsLocal = isLocal;
+		PlayerNameLabel.text = info.Name;
+		LevelLabel.text = (isLocal ? AccountManager.GetLevel().ToString() : "-");
+		KillsLabel.text = info.Kills.ToString();
+		DeathsLabel.text = info.Deaths.ToString();
+		NetClient client = NetClient.Instance;
+		PingLabel.text = ((isLocal && client != null) ? client.PingMs.ToString() : "-");
+		base.name = PlayerNameLabel.text;
+		Widget.alpha = (info.Alive ? 1f : 0.5f);
+		Color color = (isLocal ? Color.green : Color.white);
+		PlayerNameLabel.color = color;
+		LevelLabel.color = color;
+		KillsLabel.color = color;
+		DeathsLabel.color = color;
+		PingLabel.color = color;
 	}
 
 	public void SetData(PhotonPlayer playerInfo)

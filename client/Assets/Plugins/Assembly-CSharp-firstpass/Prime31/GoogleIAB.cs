@@ -6,15 +6,60 @@ namespace Prime31
 	{
 		private static AndroidJavaObject _plugin;
 
+		private static bool _available;
+
 		static GoogleIAB()
 		{
 			if (Application.platform != RuntimePlatform.Android)
 			{
 				return;
 			}
-			using (AndroidJavaClass androidJavaClass = new AndroidJavaClass("com.prime31.GoogleIABPlugin"))
+			try
 			{
-				_plugin = androidJavaClass.CallStatic<AndroidJavaObject>("instance", new object[0]);
+				using (AndroidJavaClass androidJavaClass = new AndroidJavaClass("com.prime31.GoogleIABPlugin"))
+				{
+					_plugin = androidJavaClass.CallStatic<AndroidJavaObject>("instance", new object[0]);
+					_available = _plugin != null;
+				}
+			}
+			catch (System.Exception e)
+			{
+				_plugin = null;
+				_available = false;
+				Debug.LogWarning("[IAB] plugin unavailable: " + e.Message);
+			}
+		}
+
+		private static void SafeCall(string method, params object[] args)
+		{
+			if (!_available || _plugin == null)
+			{
+				return;
+			}
+			try
+			{
+				_plugin.Call(method, args);
+			}
+			catch (System.Exception e)
+			{
+				Debug.LogWarning("[IAB] " + method + " failed: " + e.Message);
+			}
+		}
+
+		private static T SafeCall<T>(string method, params object[] args)
+		{
+			if (!_available || _plugin == null)
+			{
+				return default(T);
+			}
+			try
+			{
+				return _plugin.Call<T>(method, args);
+			}
+			catch (System.Exception e)
+			{
+				Debug.LogWarning("[IAB] " + method + " failed: " + e.Message);
+				return default(T);
 			}
 		}
 
@@ -26,7 +71,7 @@ namespace Prime31
 				{
 					Debug.LogWarning("YOU HAVE ENABLED HIGH DETAIL LOGS. DO NOT DISTRIBUTE THE GENERATED APK PUBLICLY. IT WILL DUMP SENSITIVE INFORMATION TO THE CONSOLE!");
 				}
-				_plugin.Call("enableLogging", shouldEnable);
+				SafeCall("enableLogging", shouldEnable);
 			}
 		}
 
@@ -34,7 +79,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("setAutoVerifySignatures", shouldVerify);
+				SafeCall("setAutoVerifySignatures", shouldVerify);
 			}
 		}
 
@@ -42,7 +87,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("init", publicKey);
+				SafeCall("init", publicKey);
 			}
 		}
 
@@ -50,7 +95,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("unbindService");
+				SafeCall("unbindService");
 			}
 		}
 
@@ -60,14 +105,14 @@ namespace Prime31
 			{
 				return false;
 			}
-			return _plugin.Call<bool>("areSubscriptionsSupported", new object[0]);
+			return SafeCall<bool>("areSubscriptionsSupported", new object[0]);
 		}
 
 		public static void queryInventory(string[] skus)
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("queryInventory", new object[1] { skus });
+				SafeCall("queryInventory", new object[1] { skus });
 			}
 		}
 
@@ -80,7 +125,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("purchaseProduct", sku, developerPayload);
+				SafeCall("purchaseProduct", sku, developerPayload);
 			}
 		}
 
@@ -88,7 +133,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("consumeProduct", sku);
+				SafeCall("consumeProduct", sku);
 			}
 		}
 
@@ -96,7 +141,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("consumeProducts", new object[1] { skus });
+				SafeCall("consumeProducts", new object[1] { skus });
 			}
 		}
 	}

@@ -5,6 +5,8 @@ using UnityEngine;
 
 public class ControllerManager : Photon.MonoBehaviour
 {
+	public static bool ForceRemote;
+
 	private Transform PlayerTransform;
 
 	[NonSerialized]
@@ -20,8 +22,11 @@ public class ControllerManager : Photon.MonoBehaviour
 	private void Awake()
 	{
 		PhotonNetwork.AddSendMonoMessageTargets(base.gameObject);
-		base.name = base.photonView.owner.name;
-		if (base.photonView.isMine)
+		if (base.photonView.owner != null)
+		{
+			base.name = base.photonView.owner.name;
+		}
+		if (base.photonView.isMine && !ForceRemote)
 		{
 			PlayerTransform = Utils.AddChild(GameSettings.instance.PlayerController, base.transform).transform;
 			PlayerInput = PlayerTransform.GetComponent<PlayerInput>();

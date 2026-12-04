@@ -7,15 +7,60 @@ namespace Prime31
 	{
 		private static AndroidJavaObject _plugin;
 
+		private static bool _available;
+
 		static PlayGameServices()
 		{
 			if (Application.platform != RuntimePlatform.Android)
 			{
 				return;
 			}
-			using (AndroidJavaClass androidJavaClass = new AndroidJavaClass("com.prime31.PlayGameServicesPlugin"))
+			try
 			{
-				_plugin = androidJavaClass.CallStatic<AndroidJavaObject>("instance", new object[0]);
+				using (AndroidJavaClass androidJavaClass = new AndroidJavaClass("com.prime31.PlayGameServicesPlugin"))
+				{
+					_plugin = androidJavaClass.CallStatic<AndroidJavaObject>("instance", new object[0]);
+					_available = _plugin != null;
+				}
+			}
+			catch (System.Exception e)
+			{
+				_plugin = null;
+				_available = false;
+				Debug.LogWarning("[PGS] plugin unavailable: " + e.Message + "\n" + System.Environment.StackTrace);
+			}
+		}
+
+		private static void SafeCall(string method, params object[] args)
+		{
+			if (!_available || _plugin == null)
+			{
+				return;
+			}
+			try
+			{
+				_plugin.Call(method, args);
+			}
+			catch (System.Exception e)
+			{
+				Debug.LogWarning("[PGS] " + method + " failed: " + e.Message);
+			}
+		}
+
+		private static T SafeCall<T>(string method, params object[] args)
+		{
+			if (!_available || _plugin == null)
+			{
+				return default(T);
+			}
+			try
+			{
+				return _plugin.Call<T>(method, args);
+			}
+			catch (System.Exception e)
+			{
+				Debug.LogWarning("[PGS] " + method + " failed: " + e.Message);
+				return default(T);
 			}
 		}
 
@@ -25,7 +70,7 @@ namespace Prime31
 			{
 				return null;
 			}
-			return _plugin.Call<string>("getAuthToken", new object[1] { scope });
+			return SafeCall<string>("getAuthToken", new object[1] { scope });
 		}
 
 		public static string getGamesServerAuthCode(string serverClientId)
@@ -34,7 +79,7 @@ namespace Prime31
 			{
 				return null;
 			}
-			return _plugin.Call<string>("getGamesServerAuthCode", new object[1] { serverClientId });
+			return SafeCall<string>("getGamesServerAuthCode", new object[1] { serverClientId });
 		}
 
 		public static void setAchievementToastSettings(GPGToastPlacement placement, int offset)
@@ -51,7 +96,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("setMaxSnapshotConflictResolveRetries", maxRetries);
+				SafeCall("setMaxSnapshotConflictResolveRetries", maxRetries);
 			}
 		}
 
@@ -59,7 +104,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("enableDebugLog", shouldEnable);
+				SafeCall("enableDebugLog", shouldEnable);
 			}
 		}
 
@@ -67,7 +112,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("setToastSettings", (int)placement);
+				SafeCall("setToastSettings", (int)placement);
 			}
 		}
 
@@ -77,7 +122,7 @@ namespace Prime31
 			{
 				return null;
 			}
-			return _plugin.Call<string>("getLaunchInvitation", new object[0]);
+			return SafeCall<string>("getLaunchInvitation", new object[0]);
 		}
 
 		public static void init(string clientId, bool requestAppStateScope, bool fetchMetadataAfterAuthentication = true, bool pauseUnityWhileShowingFullScreenViews = true)
@@ -88,7 +133,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("attemptSilentAuthentication");
+				SafeCall("attemptSilentAuthentication");
 			}
 		}
 
@@ -96,7 +141,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("authenticate");
+				SafeCall("authenticate");
 			}
 		}
 
@@ -104,7 +149,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("signOut");
+				SafeCall("signOut");
 			}
 		}
 
@@ -114,7 +159,7 @@ namespace Prime31
 			{
 				return false;
 			}
-			return _plugin.Call<bool>("isSignedIn", new object[0]);
+			return SafeCall<bool>("isSignedIn", new object[0]);
 		}
 
 		public static GPGPlayerInfo getLocalPlayerInfo()
@@ -124,7 +169,11 @@ namespace Prime31
 			{
 				return result;
 			}
-			string json = _plugin.Call<string>("getLocalPlayerInfo", new object[0]);
+			string json = SafeCall<string>("getLocalPlayerInfo", new object[0]);
+			if (string.IsNullOrEmpty(json))
+			{
+				return result;
+			}
 			return Json.decode<GPGPlayerInfo>(json);
 		}
 
@@ -132,7 +181,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadPlayer", playerId);
+				SafeCall("loadPlayer", playerId);
 			}
 		}
 
@@ -140,7 +189,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadPlayerStats", forceReload);
+				SafeCall("loadPlayerStats", forceReload);
 			}
 		}
 
@@ -148,7 +197,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadBasicModelData");
+				SafeCall("loadBasicModelData");
 			}
 		}
 
@@ -156,7 +205,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadProfileImageForUri", uri);
+				SafeCall("loadProfileImageForUri", uri);
 			}
 		}
 
@@ -164,7 +213,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showShareDialog", prefillText, urlToShare);
+				SafeCall("showShareDialog", prefillText, urlToShare);
 			}
 		}
 
@@ -172,7 +221,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showAchievements");
+				SafeCall("showAchievements");
 			}
 		}
 
@@ -180,7 +229,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("revealAchievement", achievementId);
+				SafeCall("revealAchievement", achievementId);
 			}
 		}
 
@@ -188,7 +237,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("unlockAchievement", achievementId, showsCompletionNotification);
+				SafeCall("unlockAchievement", achievementId, showsCompletionNotification);
 			}
 		}
 
@@ -196,7 +245,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("incrementAchievement", achievementId, numSteps);
+				SafeCall("incrementAchievement", achievementId, numSteps);
 			}
 		}
 
@@ -206,7 +255,11 @@ namespace Prime31
 			{
 				return new List<GPGAchievementMetadata>();
 			}
-			string json = _plugin.Call<string>("getAllAchievementMetadata", new object[0]);
+			string json = SafeCall<string>("getAllAchievementMetadata", new object[0]);
+			if (string.IsNullOrEmpty(json))
+			{
+				return new List<GPGAchievementMetadata>();
+			}
 			return Json.decode<List<GPGAchievementMetadata>>(json);
 		}
 
@@ -214,7 +267,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showLeaderboard", leaderboardId);
+				SafeCall("showLeaderboard", leaderboardId);
 			}
 		}
 
@@ -222,7 +275,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showLeaderboards");
+				SafeCall("showLeaderboards");
 			}
 		}
 
@@ -230,7 +283,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("submitScore", leaderboardId, score, scoreTag);
+				SafeCall("submitScore", leaderboardId, score, scoreTag);
 			}
 		}
 
@@ -238,7 +291,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadScoresForLeaderboard", leaderboardId, (int)timeScope, isSocial, personalWindow);
+				SafeCall("loadScoresForLeaderboard", leaderboardId, (int)timeScope, isSocial, personalWindow);
 			}
 		}
 
@@ -246,7 +299,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadMoreScoresForLeaderboard", leaderboardId);
+				SafeCall("loadMoreScoresForLeaderboard", leaderboardId);
 			}
 		}
 
@@ -254,7 +307,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadCurrentPlayerLeaderboardScore", leaderboardId, (int)timeScope, isSocial);
+				SafeCall("loadCurrentPlayerLeaderboardScore", leaderboardId, (int)timeScope, isSocial);
 			}
 		}
 
@@ -264,7 +317,11 @@ namespace Prime31
 			{
 				return new List<GPGLeaderboardMetadata>();
 			}
-			string json = _plugin.Call<string>("getAllLeaderboardMetadata", new object[0]);
+			string json = SafeCall<string>("getAllLeaderboardMetadata", new object[0]);
+			if (string.IsNullOrEmpty(json))
+			{
+				return new List<GPGLeaderboardMetadata>();
+			}
 			return Json.decode<List<GPGLeaderboardMetadata>>(json);
 		}
 
@@ -272,7 +329,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadAllEvents");
+				SafeCall("loadAllEvents");
 			}
 		}
 
@@ -280,7 +337,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android && steps > 0)
 			{
-				_plugin.Call("incrementEvent", eventId, steps);
+				SafeCall("incrementEvent", eventId, steps);
 			}
 		}
 
@@ -288,7 +345,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadAllQuests");
+				SafeCall("loadAllQuests");
 			}
 		}
 
@@ -296,7 +353,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showStateChangedPopup", questId);
+				SafeCall("showStateChangedPopup", questId);
 			}
 		}
 
@@ -304,7 +361,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showQuestList");
+				SafeCall("showQuestList");
 			}
 		}
 
@@ -312,7 +369,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("claimQuest", questId, questMilestoneId);
+				SafeCall("claimQuest", questId, questMilestoneId);
 			}
 		}
 
@@ -320,7 +377,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("showSnapshotList", maxSavedGamesToShow, title, allowAddButton, allowDelete);
+				SafeCall("showSnapshotList", maxSavedGamesToShow, title, allowAddButton, allowDelete);
 			}
 		}
 
@@ -328,7 +385,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("saveSnapshot", snapshotName, createIfMissing, data, description, (int)conflictPolicy);
+				SafeCall("saveSnapshot", snapshotName, createIfMissing, data, description, (int)conflictPolicy);
 			}
 		}
 
@@ -336,7 +393,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("loadSnapshot", snapshotName);
+				SafeCall("loadSnapshot", snapshotName);
 			}
 		}
 
@@ -344,7 +401,7 @@ namespace Prime31
 		{
 			if (Application.platform == RuntimePlatform.Android)
 			{
-				_plugin.Call("deleteSnapshot", snapshotName);
+				SafeCall("deleteSnapshot", snapshotName);
 			}
 		}
 	}

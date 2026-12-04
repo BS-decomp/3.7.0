@@ -70,6 +70,14 @@ public class RoomInfo
 		nameField = roomName;
 	}
 
+	public static RoomInfo Create(string roomName, byte maxPlayers, int playerCount, Hashtable properties)
+	{
+		RoomInfo info = new RoomInfo(roomName, properties);
+		info.maxPlayersField = maxPlayers;
+		info.playerCount = playerCount;
+		return info;
+	}
+
 	public override bool Equals(object p)
 	{
 		Room room = p as Room;

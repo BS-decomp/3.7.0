@@ -46,6 +46,23 @@ public static class PhotonNetwork
 
 	private static Room offlineModeRoom;
 
+	// True while PUN runs as a local stand-in for our own server (offlineModeRoom).
+	// The public offlineMode property below is intentionally scene-aware: gameplay
+	// scenes must look like a normal room to the original mode scripts.
+	public static bool IsLocalMode
+	{
+		get
+		{
+			return isOfflineMode;
+		}
+	}
+
+	public static bool IsOfflineScene()
+	{
+		string scene = Application.loadedLevelName;
+		return scene == "Menu" || scene == "MainTutorial" || scene == "Shooting Range" || scene == "Logo" || scene == "AwakeScene";
+	}
+
 	[Obsolete("Used for compatibility with Unity networking only.")]
 	public static int maxConnections;
 
@@ -83,7 +100,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return true;
 			}
@@ -99,7 +116,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			return networkingPeer.IsInitialConnect && !offlineMode;
+			return networkingPeer.IsInitialConnect && !IsLocalMode;
 		}
 	}
 
@@ -111,7 +128,7 @@ public static class PhotonNetwork
 			{
 				return false;
 			}
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return true;
 			}
@@ -136,7 +153,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return ConnectionState.Connected;
 			}
@@ -166,7 +183,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return (offlineModeRoom == null) ? PeerState.ConnectedToMaster : PeerState.Joined;
 			}
@@ -229,7 +246,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return player;
 			}
@@ -303,7 +320,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			return isOfflineMode;
+			return isOfflineMode && IsOfflineScene();
 		}
 		set
 		{
@@ -499,7 +516,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return Time.time;
 			}
@@ -513,7 +530,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return Environment.TickCount;
 			}
@@ -525,7 +542,7 @@ public static class PhotonNetwork
 	{
 		get
 		{
-			if (offlineMode)
+			if (IsLocalMode)
 			{
 				return true;
 			}
@@ -756,7 +773,7 @@ public static class PhotonNetwork
 			offlineMode = true;
 			return true;
 		}
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			Debug.LogWarning("ConnectUsingSettings() disabled the offline mode. No longer offline.");
 		}
@@ -783,7 +800,7 @@ public static class PhotonNetwork
 			Debug.LogWarning("ConnectToMaster() failed. Can only connect while in state 'Disconnected'. Current state: " + networkingPeer.PeerState);
 			return false;
 		}
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			offlineMode = false;
 			Debug.LogWarning("ConnectToMaster() disabled the offline mode. No longer offline.");
@@ -874,7 +891,7 @@ public static class PhotonNetwork
 
 	public static string NetworkStatisticsToString()
 	{
-		if (networkingPeer == null || offlineMode)
+		if (networkingPeer == null || IsLocalMode)
 		{
 			return "Offline or in OfflineMode. No VitalStats available.";
 		}
@@ -898,7 +915,7 @@ public static class PhotonNetwork
 
 	public static void Disconnect()
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			offlineMode = false;
 			offlineModeRoom = null;
@@ -932,7 +949,7 @@ public static class PhotonNetwork
 
 	private static bool CreateRoom(string roomName, RoomOptions roomOptions, TypedLobby typedLobby, string[] expectedUsers)
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			if (offlineModeRoom != null)
 			{
@@ -957,7 +974,7 @@ public static class PhotonNetwork
 
 	public static bool JoinRoom(string roomName)
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			if (offlineModeRoom != null)
 			{
@@ -984,7 +1001,7 @@ public static class PhotonNetwork
 
 	public static bool JoinOrCreateRoom(string roomName, RoomOptions roomOptions, TypedLobby typedLobby)
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			if (offlineModeRoom != null)
 			{
@@ -1026,7 +1043,7 @@ public static class PhotonNetwork
 
 	public static bool JoinRandomRoom(Hashtable expectedCustomRoomProperties, byte expectedMaxPlayers, MatchmakingMode matchingType, TypedLobby typedLobby, string sqlLobbyFilter)
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			if (offlineModeRoom != null)
 			{
@@ -1097,7 +1114,7 @@ public static class PhotonNetwork
 
 	public static bool LeaveRoom()
 	{
-		if (offlineMode)
+		if (IsLocalMode)
 		{
 			offlineModeRoom = null;
 			NetworkingPeer.SendMonoMessage(PhotonNetworkingMessage.OnLeftRoom);
@@ -1112,7 +1129,7 @@ public static class PhotonNetwork
 
 	public static RoomInfo[] GetRoomList()
 	{
-		if (offlineMode || networkingPeer == null)
+		if (IsLocalMode || networkingPeer == null)
 		{
 			return new RoomInfo[0];
 		}
@@ -1258,6 +1275,10 @@ public static class PhotonNetwork
 		if (!UsePrefabCache || !PrefabCache.TryGetValue(prefabName, out value))
 		{
 			value = (GameObject)Resources.Load(prefabName, typeof(GameObject));
+			if (value == null && prefabName.StartsWith("Player/"))
+			{
+				value = (GameObject)Resources.Load("player/" + prefabName.Substring("Player/".Length), typeof(GameObject));
+			}
 			if (UsePrefabCache)
 			{
 				PrefabCache.Add(prefabName, value);
@@ -1299,6 +1320,10 @@ public static class PhotonNetwork
 		if (!UsePrefabCache || !PrefabCache.TryGetValue(prefabName, out value))
 		{
 			value = (GameObject)Resources.Load(prefabName, typeof(GameObject));
+			if (value == null && prefabName.StartsWith("Player/"))
+			{
+				value = (GameObject)Resources.Load("player/" + prefabName.Substring("Player/".Length), typeof(GameObject));
+			}
 			if (UsePrefabCache)
 			{
 				PrefabCache.Add(prefabName, value);
@@ -1372,7 +1397,7 @@ public static class PhotonNetwork
 
 	public static bool SetMasterClient(PhotonPlayer masterClientPlayer)
 	{
-		if (!inRoom || !VerifyCanUseNetwork() || offlineMode)
+		if (!inRoom || !VerifyCanUseNetwork() || IsLocalMode)
 		{
 			if (logLevel == PhotonLogLevel.Informational)
 			{

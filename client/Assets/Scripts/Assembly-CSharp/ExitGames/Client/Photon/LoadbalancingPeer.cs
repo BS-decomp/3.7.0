@@ -229,6 +229,10 @@ namespace ExitGames.Client.Photon
 
 		protected internal bool OpSetPropertiesOfActor(int actorNr, Hashtable actorProperties, Hashtable expectedProperties = null, bool webForward = false)
 		{
+			if (PhotonNetwork.IsLocalMode)
+			{
+				return false;
+			}
 			if ((int)base.DebugOut >= 3)
 			{
 				base.Listener.DebugReturn(DebugLevel.INFO, "OpSetPropertiesOfActor()");
@@ -270,6 +274,10 @@ namespace ExitGames.Client.Photon
 
 		protected internal bool OpSetPropertiesOfRoom(Hashtable gameProperties, Hashtable expectedProperties = null, bool webForward = false)
 		{
+			if (PhotonNetwork.IsLocalMode)
+			{
+				return false;
+			}
 			if ((int)base.DebugOut >= 3)
 			{
 				base.Listener.DebugReturn(DebugLevel.INFO, "OpSetPropertiesOfRoom()");

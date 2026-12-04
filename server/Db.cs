@@ -1,0 +1,304 @@
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Data.Sqlite;
+
+namespace VlalStrike.Server;
+
+public sealed class Profile
+{
+    public string AccountId = "";
+    public string Name = "";
+    public long Currency;
+    public long Xp;
+    public int Kills;
+    public int Deaths;
+    public List<string> Items = new();
+    public bool IsNew;
+}
+
+public static class NameRules
+{
+    public const int MinLength = 3;
+    public const int MaxLength = 12;
+
+    public static string? Validate(string? raw)
+    {
+        if (raw == null) return "Empty name";
+        string name = raw.Trim();
+        if (name.Length < MinLength) return "Name is too short";
+        if (name.Length > MaxLength) return "Name is too long";
+        for (int i = 0; i < name.Length; i++)
+        {
+            if (!IsAllowed(name[i]))
+                return "Forbidden character";
+        }
+        return null;
+    }
+
+    public static bool IsAllowed(char c)
+    {
+        if (c >= 'a' && c <= 'z') return true;
+        if (c >= 'A' && c <= 'Z') return true;
+        if (c >= 'а' && c <= 'я') return true;
+        if (c >= 'А' && c <= 'Я') return true;
+        if (c == 'ё' || c == 'Ё') return true;
+        if (c >= '0' && c <= '9') return true;
+        return c is '-' or '_' or '#' or '@' or '$' or '&' or '!' or '?';
+    }
+
+    public static string Sha256Hex(string value)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    public static bool IsToken(string? token)
+    {
+        if (token == null || token.Length != 64) return false;
+        for (int i = 0; i < token.Length; i++)
+        {
+            char c = token[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+}
+
+public sealed class Db
+{
+    private readonly string _path;
+    private readonly object _lock = new();
+
+    public Db(string path)
+    {
+        _path = Path.GetFullPath(path);
+        string? dir = Path.GetDirectoryName(_path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        Init();
+    }
+
+    private SqliteConnection Open()
+    {
+        SqliteConnection connection = new("Data Source=" + _path + ";Pooling=True");
+        connection.Open();
+        using SqliteCommand pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;";
+        pragma.ExecuteNonQuery();
+        return connection;
+    }
+
+    private void Init()
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using (SqliteCommand cmd = c.CreateCommand())
+            {
+                cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT,
+    name TEXT NOT NULL DEFAULT '',
+    currency INTEGER NOT NULL DEFAULT 0,
+    xp INTEGER NOT NULL DEFAULT 0,
+    kills INTEGER NOT NULL DEFAULT 0,
+    deaths INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inventory (
+    account_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    acquired INTEGER NOT NULL,
+    PRIMARY KEY (account_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS inventory_account ON inventory(account_id);
+";
+                cmd.ExecuteNonQuery();
+            }
+
+            if (!HasColumn(c, "accounts", "token_hash"))
+            {
+                using SqliteCommand alter = c.CreateCommand();
+                alter.CommandText = "ALTER TABLE accounts ADD COLUMN token_hash TEXT";
+                alter.ExecuteNonQuery();
+                Console.WriteLine("db: added accounts.token_hash");
+            }
+
+            using (SqliteCommand idx = c.CreateCommand())
+            {
+                idx.CommandText = "CREATE UNIQUE INDEX IF NOT EXISTS accounts_token ON accounts(token_hash) WHERE token_hash IS NOT NULL";
+                idx.ExecuteNonQuery();
+            }
+        }
+    }
+
+    private static bool HasColumn(SqliteConnection c, string table, string column)
+    {
+        using SqliteCommand cmd = c.CreateCommand();
+        cmd.CommandText = "PRAGMA table_info(" + table + ")";
+        using SqliteDataReader r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public Profile GetOrCreateByToken(string tokenHash)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+
+            string? accountId = null;
+            using (SqliteCommand find = c.CreateCommand())
+            {
+                find.CommandText = "SELECT id FROM accounts WHERE token_hash = $hash LIMIT 1";
+                find.Parameters.AddWithValue("$hash", tokenHash);
+                accountId = find.ExecuteScalar() as string;
+            }
+
+            bool created = false;
+            if (accountId == null)
+            {
+                accountId = Guid.NewGuid().ToString("N");
+                using SqliteCommand insert = c.CreateCommand();
+                insert.CommandText = @"INSERT INTO accounts (id, token_hash, name, created, last_seen)
+VALUES ($id, $hash, '', $now, $now)";
+                insert.Parameters.AddWithValue("$id", accountId);
+                insert.Parameters.AddWithValue("$hash", tokenHash);
+                insert.Parameters.AddWithValue("$now", now);
+                insert.ExecuteNonQuery();
+                created = true;
+            }
+            else
+            {
+                using SqliteCommand touch = c.CreateCommand();
+                touch.CommandText = "UPDATE accounts SET last_seen = $now WHERE id = $id";
+                touch.Parameters.AddWithValue("$now", now);
+                touch.Parameters.AddWithValue("$id", accountId);
+                touch.ExecuteNonQuery();
+            }
+
+            return Load(c, accountId, created);
+        }
+    }
+
+    public Profile? GetById(string accountId)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand check = c.CreateCommand();
+            check.CommandText = "SELECT 1 FROM accounts WHERE id = $id LIMIT 1";
+            check.Parameters.AddWithValue("$id", accountId);
+            if (check.ExecuteScalar() == null) return null;
+            return Load(c, accountId, false);
+        }
+    }
+
+    private static Profile Load(SqliteConnection c, string accountId, bool created)
+    {
+        Profile profile = new() { AccountId = accountId, IsNew = created };
+        using (SqliteCommand cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT name, currency, xp, kills, deaths FROM accounts WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", accountId);
+            using SqliteDataReader r = cmd.ExecuteReader();
+            if (r.Read())
+            {
+                profile.Name = r.GetString(0);
+                profile.Currency = r.GetInt64(1);
+                profile.Xp = r.GetInt64(2);
+                profile.Kills = r.GetInt32(3);
+                profile.Deaths = r.GetInt32(4);
+            }
+        }
+        using (SqliteCommand cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT item_id FROM inventory WHERE account_id = $id";
+            cmd.Parameters.AddWithValue("$id", accountId);
+            using SqliteDataReader r = cmd.ExecuteReader();
+            while (r.Read()) profile.Items.Add(r.GetString(0));
+        }
+        return profile;
+    }
+
+    public bool SetName(string accountId, string name)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand cmd = c.CreateCommand();
+            cmd.CommandText = "UPDATE accounts SET name = $name WHERE id = $id";
+            cmd.Parameters.AddWithValue("$name", name);
+            cmd.Parameters.AddWithValue("$id", accountId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public bool Owns(string accountId, string itemId)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM inventory WHERE account_id = $id AND item_id = $item LIMIT 1";
+            cmd.Parameters.AddWithValue("$id", accountId);
+            cmd.Parameters.AddWithValue("$item", itemId);
+            return cmd.ExecuteScalar() != null;
+        }
+    }
+
+    public void Grant(string accountId, string itemId, string kind)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand cmd = c.CreateCommand();
+            cmd.CommandText = "INSERT OR IGNORE INTO inventory (account_id, item_id, kind, acquired) VALUES ($id, $item, $kind, $now)";
+            cmd.Parameters.AddWithValue("$id", accountId);
+            cmd.Parameters.AddWithValue("$item", itemId);
+            cmd.Parameters.AddWithValue("$kind", kind);
+            cmd.Parameters.AddWithValue("$now", now);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public long AddCurrency(string accountId, long delta)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand cmd = c.CreateCommand();
+            cmd.CommandText = "UPDATE accounts SET currency = MAX(0, currency + $delta) WHERE id = $id; SELECT currency FROM accounts WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$delta", delta);
+            cmd.Parameters.AddWithValue("$id", accountId);
+            object? value = cmd.ExecuteScalar();
+            return value == null ? 0 : Convert.ToInt64(value);
+        }
+    }
+
+    public void AddMatch(string accountId, int kills, int deaths, long money, long xp)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection c = Open();
+            using SqliteCommand cmd = c.CreateCommand();
+            cmd.CommandText = @"UPDATE accounts SET kills = kills + $k, deaths = deaths + $d,
+currency = MAX(0, currency + $money), xp = MAX(0, xp + $xp) WHERE id = $id";
+            cmd.Parameters.AddWithValue("$k", kills);
+            cmd.Parameters.AddWithValue("$d", deaths);
+            cmd.Parameters.AddWithValue("$money", money);
+            cmd.Parameters.AddWithValue("$xp", xp);
+            cmd.Parameters.AddWithValue("$id", accountId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+}

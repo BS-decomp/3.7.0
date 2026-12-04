@@ -1,0 +1,176 @@
+using System.Numerics;
+
+namespace VlalStrike.Server;
+
+public static class Collision
+{
+    public const float Radius = 0.35f;
+    public const float Height = 1.8f;
+    public const float EyeHeight = 1.62f;
+    public const float MaxStep = 0.25f;
+
+    public static void Move(MapData map, ref Vector3 position, ref Vector3 velocity, float dt, List<int> cache, out bool grounded)
+    {
+        Vector3 delta = velocity * dt;
+        float length = delta.Length();
+        int steps = Math.Max(1, (int)MathF.Ceiling(length / MaxStep));
+        Vector3 step = delta / steps;
+        for (int i = 0; i < steps; i++)
+        {
+            position += step;
+            Resolve(map, ref position, ref velocity, cache);
+        }
+        grounded = CheckGround(map, position);
+        if (grounded && velocity.Y < 0f) velocity.Y = 0f;
+    }
+
+    public static void Resolve(MapData map, ref Vector3 position, ref Vector3 velocity, List<int> cache)
+    {
+        for (int pass = 0; pass < 2; pass++)
+        {
+            Vector3 low = position + new Vector3(0, Radius, 0);
+            Vector3 high = position + new Vector3(0, Height - Radius, 0);
+            Vector3 min = Vector3.Min(low, high) - new Vector3(Radius + 0.05f);
+            Vector3 max = Vector3.Max(low, high) + new Vector3(Radius + 0.05f);
+            map.Bvh.Query(min, max, cache);
+
+            for (int i = 0; i < cache.Count; i++)
+            {
+                ref Tri tri = ref map.Solid[cache[i]];
+                for (int s = 0; s < 3; s++)
+                {
+                    Vector3 center = position + new Vector3(0, Radius + (Height - Radius * 2f) * (s / 2f), 0);
+                    Vector3 closest = ClosestPointOnTriangle(center, tri);
+                    Vector3 delta = center - closest;
+                    float dist2 = delta.LengthSquared();
+                    if (!float.IsFinite(dist2)) continue;
+                    if (dist2 >= Radius * Radius) continue;
+
+                    float dist = MathF.Sqrt(dist2);
+                    Vector3 normal = dist > 1e-5f ? delta / dist : tri.Normal;
+                    position += normal * (Radius - dist);
+
+                    float vn = Vector3.Dot(velocity, normal);
+                    if (vn < 0f) velocity -= normal * vn;
+                }
+            }
+        }
+    }
+
+    public static bool TryFit(MapData map, ref Vector3 position, List<int> cache, float maxPush)
+    {
+        Vector3 original = position;
+        Vector3 velocity = Vector3.Zero;
+        Resolve(map, ref position, ref velocity, cache);
+        return (position - original).Length() <= maxPush;
+    }
+
+    public static bool CheckGround(MapData map, Vector3 position)
+    {
+        Vector3 origin = position + new Vector3(0, 0.08f, 0);
+        return map.Bvh.Raycast(origin, -Vector3.UnitY, 0.22f, out _, out _);
+    }
+
+    public static bool RayPlayers(Vector3 origin, Vector3 direction, float maxDistance,
+        IEnumerable<(int Id, Vector3 Feet, float Radius, float Height)> players,
+        out int hitId, out float hitDistance, out Vector3 hitPoint)
+    {
+        hitId = -1;
+        hitDistance = maxDistance;
+        hitPoint = origin + direction * maxDistance;
+
+        foreach ((int id, Vector3 feet, float radius, float height) in players)
+        {
+            for (int s = 0; s < 6; s++)
+            {
+                Vector3 center = feet + new Vector3(0, radius + (height - radius * 2f) * (s / 5f), 0);
+                if (!RaySphere(origin, direction, center, radius, out float t)) continue;
+                if (t >= hitDistance) continue;
+                hitDistance = t;
+                hitId = id;
+                hitPoint = origin + direction * t;
+            }
+        }
+        return hitId >= 0;
+    }
+
+    public static bool RaySphere(Vector3 origin, Vector3 direction, Vector3 center, float radius, out float t)
+    {
+        t = 0;
+        Vector3 oc = origin - center;
+        float b = Vector3.Dot(oc, direction);
+        float c = Vector3.Dot(oc, oc) - radius * radius;
+        float disc = b * b - c;
+        if (disc < 0f) return false;
+        float sq = MathF.Sqrt(disc);
+        float t0 = -b - sq;
+        if (t0 < 0f) t0 = -b + sq;
+        if (t0 < 0f) return false;
+        t = t0;
+        return true;
+    }
+
+    public static Vector3 ClosestPointOnTriangle(Vector3 p, in Tri tri)
+    {
+        Vector3 a = tri.A, b = tri.B, c = tri.C;
+        Vector3 ab = b - a;
+        Vector3 ac = c - a;
+        Vector3 ap = p - a;
+
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0f && d2 <= 0f) return a;
+
+        Vector3 bp = p - b;
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0f && d4 <= d3) return b;
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f)
+        {
+            float denom = d1 - d3;
+            float v = MathF.Abs(denom) > 1e-8f ? d1 / denom : 0f;
+            return a + ab * v;
+        }
+
+        Vector3 cp = p - c;
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0f && d5 <= d6) return c;
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f)
+        {
+            float denom = d2 - d6;
+            float w = MathF.Abs(denom) > 1e-8f ? d2 / denom : 0f;
+            return a + ac * w;
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0f && (d4 - d3) >= 0f && (d5 - d6) >= 0f)
+        {
+            float denom = (d4 - d3) + (d5 - d6);
+            float w = MathF.Abs(denom) > 1e-8f ? (d4 - d3) / denom : 0f;
+            return b + (c - b) * w;
+        }
+
+        float denomAll = va + vb + vc;
+        if (MathF.Abs(denomAll) < 1e-8f) return a;
+        float inv = 1f / denomAll;
+        float vv = vb * inv;
+        float ww = vc * inv;
+        Vector3 result = a + ab * vv + ac * ww;
+        if (!float.IsFinite(result.X) || !float.IsFinite(result.Y) || !float.IsFinite(result.Z))
+            return a;
+        return result;
+    }
+
+    public static Vector3 DirectionFromAngles(float yawDegrees, float pitchDegrees)
+    {
+        float yaw = yawDegrees * MathF.PI / 180f;
+        float pitch = pitchDegrees * MathF.PI / 180f;
+        float cp = MathF.Cos(pitch);
+        return new Vector3(MathF.Sin(yaw) * cp, -MathF.Sin(pitch), MathF.Cos(yaw) * cp);
+    }
+}

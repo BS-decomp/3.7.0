@@ -171,6 +171,18 @@ public static class BSBuild
     public static void BuildAndroid()
     {
         ConfigureProject();
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
+        PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7 | AndroidArchitecture.ARM64;
+        AssetDatabase.SaveAssets();
+        Build(BuildTarget.Android, Path.Combine(BuildRoot, "vlalStrike-" + Version + ".apk"));
+        EditorApplication.Exit(0);
+    }
+
+    public static void BuildAndroidMono()
+    {
+        ConfigureProject();
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
+        AssetDatabase.SaveAssets();
         Build(BuildTarget.Android, Path.Combine(BuildRoot, "vlalStrike-" + Version + ".apk"));
         EditorApplication.Exit(0);
     }

@@ -1,0 +1,537 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using LiteNetLib;
+using LiteNetLib.Utils;
+
+namespace VlalStrike.Server;
+
+public sealed class NetServer
+{
+    private sealed class Session
+    {
+        public NetPeer Peer = null!;
+        public bool Authed;
+        public int PlayerId;
+        public string AccountId = "";
+        public string Name = "";
+        public Player? Player;
+        public Room? Room;
+        public float ConnectedAt;
+        public int Packets;
+        public float WindowStart;
+    }
+
+    private readonly Config _config;
+    private readonly Db _db;
+    private readonly RoomManager _rooms;
+    private readonly EventBasedNetListener _listener;
+    private readonly NetManager _net;
+    private readonly Dictionary<NetPeer, Session> _sessions = new();
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private int _nextPlayerId = 1;
+
+    public float Now => (float)_clock.Elapsed.TotalSeconds;
+    public RoomManager Rooms => _rooms;
+
+    public NetServer(Config config, Dictionary<string, MapData> maps, Db db)
+    {
+        _config = config;
+        _db = db;
+        _rooms = new RoomManager(maps, config.MaxRooms);
+        _listener = new EventBasedNetListener();
+        _net = new NetManager(_listener)
+        {
+            UnconnectedMessagesEnabled = true,
+            BroadcastReceiveEnabled = true,
+            DisconnectTimeout = 15000,
+            UpdateTime = 15,
+            AutoRecycle = true
+        };
+
+        _listener.ConnectionRequestEvent += OnConnectionRequest;
+        _listener.PeerConnectedEvent += OnPeerConnected;
+        _listener.PeerDisconnectedEvent += OnPeerDisconnected;
+        _listener.NetworkReceiveEvent += OnNetworkReceive;
+        _listener.NetworkReceiveUnconnectedEvent += OnNetworkReceiveUnconnected;
+        _listener.NetworkErrorEvent += OnNetworkError;
+    }
+
+    public bool Start()
+    {
+        bool ok = _net.Start(_config.Port);
+        if (ok)
+            Log($"udp listening on 0.0.0.0:{_config.Port}");
+        return ok;
+    }
+
+    public void Stop()
+    {
+        _net.Stop();
+    }
+
+    public void Poll()
+    {
+        _net.PollEvents();
+    }
+
+    public void Tick(float now, float dt)
+    {
+        _rooms.Tick(now, dt);
+    }
+
+    private void OnConnectionRequest(ConnectionRequest request)
+    {
+        if (_sessions.Count >= 4000)
+        {
+            request.Reject();
+            return;
+        }
+        request.AcceptIfKey(Protocol.ConnectionKey);
+    }
+
+    private void OnPeerConnected(NetPeer peer)
+    {
+        Session session = new()
+        {
+            Peer = peer,
+            ConnectedAt = Now,
+            WindowStart = Now
+        };
+        _sessions[peer] = session;
+        Log($"peer connected {peer.Address}:{peer.Port} id={peer.Id}");
+    }
+
+    private void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
+    {
+        if (_sessions.Remove(peer, out Session? session))
+        {
+            if (session.Room != null) LeaveRoom(session, false);
+            Log($"peer disconnected {peer.Address}:{peer.Port} ({disconnectInfo.Reason})");
+        }
+    }
+
+    private void OnNetworkError(IPEndPoint endPoint, SocketError socketError)
+    {
+        Log($"network error {endPoint}: {socketError}");
+    }
+
+    private void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
+    {
+        try
+        {
+            if (!_sessions.TryGetValue(peer, out Session? session)) return;
+
+            float now = Now;
+            if (now - session.WindowStart >= 1f)
+            {
+                session.WindowStart = now;
+                session.Packets = 0;
+            }
+            session.Packets++;
+            if (session.Packets > 500) return;
+
+            byte type = reader.GetByte();
+            switch (type)
+            {
+                case Protocol.CHello:
+                    HandleHello(session, reader);
+                    break;
+                case Protocol.CRoomList:
+                    SendRoomList(session);
+                    break;
+                case Protocol.CCreateRoom:
+                    HandleCreateRoom(session, reader);
+                    break;
+                case Protocol.CJoinRoom:
+                    HandleJoinRoom(session, reader);
+                    break;
+                case Protocol.CLeaveRoom:
+                    LeaveRoom(session, true);
+                    break;
+                case Protocol.CInput:
+                    HandleInput(session, reader);
+                    break;
+                case Protocol.CSelectWeapon:
+                    if (session.Room != null && session.Player != null)
+                    {
+                        byte weaponSlot = reader.GetByte();
+                        int weaponId = reader.GetUShort();
+                        int weaponSkinId = reader.GetUShort();
+                        session.Room.SelectWeapon(session.Player, weaponSlot, weaponId, weaponSkinId);
+                    }
+                    break;
+                case Protocol.CTeam:
+                    if (session.Room != null && session.Player != null)
+                        session.Room.SetTeam(session.Player, reader.GetByte(), now);
+                    break;
+                case Protocol.CChat:
+                    if (session.Room != null && session.Player != null)
+                        session.Room.SendChat(session.Player, reader.GetString(), now);
+                    break;
+                case Protocol.CPing:
+                    HandlePing(session, reader);
+                    break;
+                case Protocol.CProfile:
+                    if (session.Authed) SendProfile(session);
+                    break;
+                case Protocol.CSetName:
+                    HandleSetName(session, reader);
+                    break;
+                case Protocol.CPos:
+                    HandlePos(session, reader);
+                    break;
+                case Protocol.CDiag:
+                    HandleDiag(session, reader);
+                    break;
+                default:
+                    if (_config.Verbose) Log($"unknown packet {type} from {peer.Address}");
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"packet error from {peer.Address}: {ex.Message}");
+        }
+        finally
+        {
+            reader.Recycle();
+        }
+    }
+
+    private void OnNetworkReceiveUnconnected(IPEndPoint remoteEndPoint, NetPacketReader reader, UnconnectedMessageType messageType)
+    {
+        try
+        {
+            if (reader.GetString() != Protocol.DiscoveryRequest) return;
+
+            NetDataWriter w = new();
+            w.Put(Protocol.DiscoveryReply);
+            w.Put(_config.Name);
+            w.Put(_config.Port);
+            w.Put((ushort)Math.Min(_rooms.Count, 65535));
+            w.Put((ushort)Math.Min(_rooms.PlayerCount, 65535));
+            w.Put(Protocol.Version);
+            _net.SendUnconnectedMessage(w, remoteEndPoint);
+            if (_config.Verbose)
+                Log($"discovery reply to {remoteEndPoint}");
+        }
+        catch
+        {
+            // ignore malformed discovery packets
+        }
+        finally
+        {
+            reader.Recycle();
+        }
+    }
+
+    private void HandleHello(Session session, NetPacketReader reader)
+    {
+        int version = reader.GetInt();
+        string token = reader.GetString();
+
+        if (version != Protocol.Version)
+        {
+            Reject(session, "Server protocol " + Protocol.Version + ", client " + version);
+            return;
+        }
+        if (session.Authed) return;
+
+        if (!NameRules.IsToken(token))
+        {
+            Reject(session, "Bad token");
+            return;
+        }
+
+        string tokenHash = NameRules.Sha256Hex(token);
+        Profile profile = _db.GetOrCreateByToken(tokenHash);
+        session.AccountId = profile.AccountId;
+        session.Name = profile.Name;
+        session.PlayerId = NextPlayerId();
+        session.Authed = true;
+
+        NetDataWriter w = new();
+        w.Put(Protocol.SHello);
+        w.Put((ushort)session.PlayerId);
+        w.Put(_config.Name);
+        w.Put(Protocol.Version);
+        w.Put(Now);
+        w.Put(profile.AccountId);
+        w.Put(profile.Name);
+        w.Put(profile.Currency);
+        w.Put(profile.Xp);
+        w.Put(profile.Kills);
+        w.Put(profile.Deaths);
+        w.Put((ushort)Math.Min(profile.Items.Count, 65535));
+        foreach (string item in profile.Items) w.Put(item);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+
+        Log($"hello account={profile.AccountId} name=\"{profile.Name}\" new={profile.IsNew} ip={session.Peer.Address}");
+    }
+
+    private void HandleSetName(Session session, NetPacketReader reader)
+    {
+        if (!session.Authed) return;
+
+        string name = reader.GetString();
+        string? error = NameRules.Validate(name);
+        if (error != null)
+        {
+            NetDataWriter deny = new();
+            deny.Put(Protocol.SNameDeny);
+            deny.Put(error);
+            Send(session, deny, DeliveryMethod.ReliableOrdered);
+            return;
+        }
+
+        name = name.Trim();
+        if (!_db.SetName(session.AccountId, name))
+        {
+            NetDataWriter deny = new();
+            deny.Put(Protocol.SNameDeny);
+            deny.Put("Account not found");
+            Send(session, deny, DeliveryMethod.ReliableOrdered);
+            return;
+        }
+
+        session.Name = name;
+
+        NetDataWriter w = new();
+        w.Put(Protocol.SNameOk);
+        w.Put(name);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+        Log($"name set account={session.AccountId} name=\"{name}\"");
+    }
+
+    private void HandleCreateRoom(Session session, NetPacketReader reader)
+    {
+        if (!session.Authed) return;
+        if (string.IsNullOrEmpty(session.Name))
+        {
+            Reject(session, "Set name first");
+            return;
+        }
+
+        string name = reader.GetString();
+        string password = reader.GetString();
+        byte mode = reader.GetByte();
+        string mapKey = reader.GetString();
+        byte maxPlayers = reader.GetByte();
+
+        if (mode != (byte)GameMode.Tdm && mode != (byte)GameMode.Zombie)
+        {
+            Reject(session, "Unknown mode");
+            return;
+        }
+        if (session.Room != null) LeaveRoom(session, false);
+
+        Room? room = _rooms.Create(name, password, (GameMode)mode, mapKey, maxPlayers, Now);
+        if (room == null)
+        {
+            Reject(session, "Map not found or room limit reached");
+            return;
+        }
+        JoinRoom(session, room);
+    }
+
+    private void HandleJoinRoom(Session session, NetPacketReader reader)
+    {
+        if (!session.Authed) return;
+        if (string.IsNullOrEmpty(session.Name))
+        {
+            Reject(session, "Set name first");
+            return;
+        }
+
+        int roomId = reader.GetInt();
+        string password = reader.GetString();
+
+        Room? room = _rooms.Get(roomId);
+        if (room == null)
+        {
+            Reject(session, "Room not found");
+            return;
+        }
+        if (!room.CheckPassword(password))
+        {
+            Reject(session, "Wrong password");
+            return;
+        }
+        if (room.Players.Count >= room.MaxPlayers)
+        {
+            Reject(session, "Room is full");
+            return;
+        }
+        if (session.Room != null) LeaveRoom(session, false);
+        JoinRoom(session, room);
+    }
+
+    private void JoinRoom(Session session, Room room)
+    {
+        Player player = new()
+        {
+            Id = session.PlayerId,
+            Peer = session.Peer,
+            AccountId = session.AccountId,
+            Name = session.Name
+        };
+
+        room.AddPlayer(player, Now);
+        session.Room = room;
+        session.Player = player;
+
+        NetDataWriter w = new();
+        w.Put(Protocol.SJoinOk);
+        w.Put((ushort)player.Id);
+        w.Put(room.Id);
+        w.Put((byte)room.Mode);
+        w.Put(room.Map.Name);
+        w.Put(room.Map.Category);
+        w.Put((byte)player.Team);
+        w.Put(player.Position.X);
+        w.Put(player.Position.Y);
+        w.Put(player.Position.Z);
+        w.Put(player.Yaw);
+        w.Put((byte)_config.TickRate);
+        w.Put((byte)room.State);
+        w.Put((byte)room.MaxPlayers);
+        w.Put((ushort)room.ScoreBlue);
+        w.Put((ushort)room.ScoreRed);
+        w.Put(room.RoundTimer);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+        room.SendPlayers();
+
+        Log($"{player.Name} joined room {room.Id} \"{room.Name}\" mode={room.Mode} map={room.Map.Name} team={player.Team}");
+    }
+
+    private void LeaveRoom(Session session, bool notify)
+    {
+        if (session.Room != null && session.Player != null)
+        {
+            Player player = session.Player;
+            _db.AddMatch(player.AccountId, player.Kills, player.Deaths,
+                player.Kills * 3L, player.Kills * 5L);
+            session.Room.RemovePlayer(player.Id, Now);
+            Log($"{player.Name} left room {session.Room.Id}");
+        }
+        session.Room = null;
+        session.Player = null;
+
+        if (notify)
+        {
+            NetDataWriter w = new();
+            w.Put(Protocol.SLeft);
+            Send(session, w, DeliveryMethod.ReliableOrdered);
+        }
+    }
+
+    private void HandleInput(Session session, NetPacketReader reader)
+    {
+        if (session.Room == null || session.Player == null) return;
+
+        uint seq = reader.GetUInt();
+        float moveX = reader.GetFloat();
+        float moveZ = reader.GetFloat();
+        float yaw = reader.GetFloat();
+        float pitch = reader.GetFloat();
+        byte buttons = reader.GetByte();
+
+        if (!float.IsFinite(moveX) || !float.IsFinite(moveZ) || !float.IsFinite(yaw) || !float.IsFinite(pitch))
+            return;
+
+        session.Room.SetInput(session.Player, seq, moveX, moveZ, yaw, pitch, buttons, Now);
+    }
+
+    private void HandleDiag(Session session, NetPacketReader reader)
+    {
+        string text = reader.GetString();
+        Console.WriteLine($"[diag] {session.AccountId} {text}");
+    }
+
+    private void HandlePos(Session session, NetPacketReader reader)
+    {
+        if (session.Room == null || session.Player == null) return;
+
+        float x = reader.GetFloat();
+        float y = reader.GetFloat();
+        float z = reader.GetFloat();
+        float yaw = reader.GetFloat();
+        float pitch = reader.GetFloat();
+
+        session.Room.SetPosition(session.Player, x, y, z, yaw, pitch, Now);
+    }
+
+    private void HandlePing(Session session, NetPacketReader reader)
+    {
+        float clientTime = reader.GetFloat();
+        NetDataWriter w = new();
+        w.Put(Protocol.SPong);
+        w.Put(clientTime);
+        w.Put(Now);
+        Send(session, w, DeliveryMethod.Unreliable);
+    }
+
+    private void SendRoomList(Session session)
+    {
+        List<RoomInfo> list = _rooms.Snapshot();
+        NetDataWriter w = new();
+        w.Put(Protocol.SRoomList);
+        w.Put((ushort)Math.Min(list.Count, 65535));
+        foreach (RoomInfo info in list)
+        {
+            w.Put(info.Id);
+            w.Put(info.Name);
+            w.Put((byte)info.Mode);
+            w.Put(info.Map);
+            w.Put((byte)Math.Min(info.Players, 255));
+            w.Put((byte)Math.Min(info.Max, 255));
+            w.Put(info.HasPassword);
+            w.Put((byte)info.State);
+        }
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+    }
+
+    private void SendProfile(Session session)
+    {
+        Profile? profile = _db.GetById(session.AccountId);
+        if (profile == null) return;
+        NetDataWriter w = new();
+        w.Put(Protocol.SProfile);
+        w.Put(profile.AccountId);
+        w.Put(profile.Name);
+        w.Put(profile.Currency);
+        w.Put(profile.Xp);
+        w.Put(profile.Kills);
+        w.Put(profile.Deaths);
+        w.Put((ushort)Math.Min(profile.Items.Count, 65535));
+        foreach (string item in profile.Items) w.Put(item);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+    }
+
+    private void Reject(Session session, string reason)
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.SJoinDeny);
+        w.Put(reason);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+        Log($"deny {session.Peer.Address}: {reason}");
+    }
+
+    private static void Send(Session session, NetDataWriter writer, DeliveryMethod delivery)
+    {
+        session.Peer.Send(writer, delivery);
+    }
+
+    private int NextPlayerId()
+    {
+        int id = _nextPlayerId++;
+        if (_nextPlayerId > 60000) _nextPlayerId = 1;
+        return id;
+    }
+
+    private void Log(string message)
+    {
+        Console.WriteLine(DateTime.Now.ToString("HH:mm:ss") + " " + message);
+    }
+}

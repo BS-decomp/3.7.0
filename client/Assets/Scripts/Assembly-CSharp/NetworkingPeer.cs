@@ -206,7 +206,7 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 	{
 		get
 		{
-			if (PhotonNetwork.offlineMode)
+			if (PhotonNetwork.IsLocalMode)
 			{
 				return mLocalActor.ID;
 			}
@@ -699,6 +699,15 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 
 	private void SendPlayerName()
 	{
+		if (PhotonNetwork.IsLocalMode)
+		{
+			if (mLocalActor != null)
+			{
+				mLocalActor.name = PlayerName;
+			}
+			mPlayernameHasToBeUpdated = false;
+			return;
+		}
 		if (State == global::PeerState.Joining)
 		{
 			mPlayernameHasToBeUpdated = true;
@@ -858,7 +867,7 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 
 	public override bool OpRaiseEvent(byte eventCode, object customEventContent, bool sendReliable, RaiseEventOptions raiseEventOptions)
 	{
-		if (PhotonNetwork.offlineMode)
+		if (PhotonNetwork.IsLocalMode)
 		{
 			return false;
 		}
@@ -2574,7 +2583,7 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 			raiseEventOptions.Encrypt = encrypt;
 			RaiseEventOptions raiseEventOptions4 = raiseEventOptions;
 			OpRaiseEvent(200, hashtable, true, raiseEventOptions4);
-			if (PhotonNetwork.offlineMode)
+			if (PhotonNetwork.IsLocalMode)
 			{
 				ExecuteRpc(hashtable, mLocalActor);
 			}
@@ -2589,7 +2598,7 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 			raiseEventOptions.Encrypt = encrypt;
 			RaiseEventOptions raiseEventOptions2 = raiseEventOptions;
 			OpRaiseEvent(200, hashtable, true, raiseEventOptions2);
-			if (PhotonNetwork.offlineMode)
+			if (PhotonNetwork.IsLocalMode)
 			{
 				ExecuteRpc(hashtable, mLocalActor);
 			}
@@ -2731,7 +2740,7 @@ internal class NetworkingPeer : LoadbalancingPeer, IPhotonPeerListener
 
 	public void RunViewUpdate()
 	{
-		if (!PhotonNetwork.connected || PhotonNetwork.offlineMode || mActors == null || mActors.Count <= 1)
+		if (!PhotonNetwork.connected || PhotonNetwork.IsLocalMode || mActors == null || mActors.Count <= 1)
 		{
 			return;
 		}

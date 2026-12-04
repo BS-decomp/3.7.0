@@ -60,13 +60,6 @@ public class mServerInfo : MonoBehaviour
 
 	private void OnNext()
 	{
-		if (m_RoomInfo.GetPassword() == mPopUp.GetInputText())
-		{
-			mPhotonSettings.OnJoinServer(m_RoomInfo);
-		}
-		else
-		{
-			UIToast.Show(Localization.Get("Password is incorrect"));
-		}
+		mPhotonSettings.OnJoinServer(m_RoomInfo, mPopUp.GetInputText());
 	}
 }

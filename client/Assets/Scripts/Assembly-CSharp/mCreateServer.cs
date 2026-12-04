@@ -33,10 +33,8 @@ public class mCreateServer : MonoBehaviour
 	{
 		ServerName.value = "Room " + UnityEngine.Random.Range(0, 9999);
 		SelectModePopupList.Clear();
-		for (int i = 0; i < Enum.GetValues(typeof(GameMode)).Length; i++)
-		{
-			SelectModePopupList.AddItem(((GameMode)i).ToString());
-		}
+		SelectModePopupList.AddItem(GameMode.TeamDeathmatch.ToString());
+		SelectModePopupList.AddItem(GameMode.ZombieSurvival.ToString());
 		for (int j = 0; j < GameSettings.instance.Weapons.Count; j++)
 		{
 			if (!GameSettings.instance.Weapons[j].WeaponLock && !GameSettings.instance.Weapons[j].WeaponSecret)
@@ -87,7 +85,7 @@ public class mCreateServer : MonoBehaviour
 			ServerName.value = "Room " + UnityEngine.Random.Range(0, 9999);
 		}
 		ServerName.value = NGUIText.StripSymbols(ServerName.value);
-		RoomInfo[] roomList = PhotonNetwork.GetRoomList();
+		RoomInfo[] roomList = NetClient.Instance != null ? NetClient.Instance.Rooms : new RoomInfo[0];
 		for (int i = 0; i < roomList.Length; i++)
 		{
 			if (roomList[i].name == ServerName.value)

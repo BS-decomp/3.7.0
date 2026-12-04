@@ -42,7 +42,7 @@ public class UIPlayerStatistics : MonoBehaviour
 
 	public static PhotonPlayer SelectPlayer;
 
-	private bool isShow;
+	private NetClient.PlayerInfo SelectedNetPlayer;
 
 	private List<UIPlayerStatisticsElement> PlayerList = new List<UIPlayerStatisticsElement>();
 
@@ -68,98 +68,81 @@ public class UIPlayerStatistics : MonoBehaviour
 
 	private void Show()
 	{
-		if (PhotonNetwork.offlineMode)
+		NetClient client = NetClient.Instance;
+		if (client == null)
 		{
 			return;
 		}
 		UIPanelManager.ShowPanel("Statistics");
-		ServerNameLabel.text = PhotonNetwork.room.name;
-		PlayersLabel.text = Localization.Get("Players") + ": " + PhotonNetwork.room.playerCount + "/" + PhotonNetwork.room.maxPlayers;
-		MapLabel.text = Localization.Get("Map") + ": " + PhotonNetwork.room.GetSceneName();
-		if (PhotonNetwork.room.GetGameMode() == GameMode.Only)
+		ClearList();
+
+		ServerNameLabel.text = ((PhotonNetwork.room != null) ? PhotonNetwork.room.name : "vlalStrike");
+		int maxPlayers = ((client.RoomMaxPlayers > 0) ? client.RoomMaxPlayers : ((PhotonNetwork.room != null) ? PhotonNetwork.room.maxPlayers : 12));
+		PlayersLabel.text = Localization.Get("Players") + ": " + client.Players.Count + "/" + maxPlayers;
+		MapLabel.text = Localization.Get("Map") + ": " + client.RoomMap;
+		ModeLabel.text = Localization.Get("Mode") + ": " + Localization.Get(client.RoomMode == (byte)GameMode.ZombieSurvival ? "ZombieSurvival" : "TeamDeathmatch");
+
+		List<NetClient.PlayerInfo> blue = new List<NetClient.PlayerInfo>();
+		List<NetClient.PlayerInfo> red = new List<NetClient.PlayerInfo>();
+		List<string> spectators = new List<string>();
+		for (int i = 0; i < client.Players.Count; i++)
 		{
-			ModeLabel.text = Localization.Get(PhotonNetwork.room.GetGameMode().ToString()) + " (" + WeaponManager.GetWeaponName(PhotonNetwork.room.GetOnlyWeapon()) + ")";
-		}
-		else
-		{
-			ModeLabel.text = Localization.Get("Mode") + ": " + Localization.Get(PhotonNetwork.room.GetGameMode().ToString());
-		}
-		PhotonPlayer[] playerList = PhotonNetwork.playerList;
-		List<PhotonPlayer> list = new List<PhotonPlayer>();
-		List<PhotonPlayer> list2 = new List<PhotonPlayer>();
-		List<string> list3 = new List<string>();
-		for (int i = 0; i < playerList.Length; i++)
-		{
-			if (playerList[i].GetTeam() == Team.Blue)
+			NetClient.PlayerInfo info = client.Players[i];
+			if (info.Team == (byte)Team.Blue)
 			{
-				list.Add(playerList[i]);
+				blue.Add(info);
 			}
-			else if (playerList[i].GetTeam() == Team.Red)
+			else if (info.Team == (byte)Team.Red)
 			{
-				list2.Add(playerList[i]);
+				red.Add(info);
 			}
-			else if (playerList[i].GetTeam() == Team.None)
+			else
 			{
-				list3.Add(playerList[i].name);
+				spectators.Add(info.Name);
 			}
 		}
-		if (PhotonNetwork.room.GetGameMode() == GameMode.PvP)
-		{
-			list.Sort(PvPMode.SortByPvP);
-			list2.Sort(PvPMode.SortByPvP);
-		}
-		else
-		{
-			list.Sort(SortByKills);
-			list2.Sort(SortByKills);
-		}
-		if (PhotonNetwork.room.GetGameMode() == GameMode.ZombieSurvival)
+		blue.Sort(ComparePlayers);
+		red.Sort(ComparePlayers);
+
+		if (client.RoomMode == (byte)GameMode.ZombieSurvival)
 		{
 			BlueLabel.text = Localization.Get("Survivors");
-		}
-		else
-		{
-			BlueLabel.text = Localization.Get("Blue Team");
-		}
-		if (PhotonNetwork.room.GetGameMode() == GameMode.ZombieSurvival)
-		{
 			RedLabel.text = Localization.Get("Zombie");
 		}
 		else
 		{
+			BlueLabel.text = Localization.Get("Blue Team");
 			RedLabel.text = Localization.Get("Red Team");
 		}
-		SpectatorsLabel.text = Localization.Get("Spectators") + ": " + string.Join(",", list3.ToArray());
-		for (int j = 0; j < list.Count; j++)
+		SpectatorsLabel.text = Localization.Get("Spectators") + ": " + string.Join(",", spectators.ToArray());
+
+		FillList(blue, BlueTeamParent, client.PlayerId);
+		FillList(red, RedTeamParent, client.PlayerId);
+	}
+
+	private void FillList(List<NetClient.PlayerInfo> players, Transform parent, ushort localId)
+	{
+		for (int i = 0; i < players.Count; i++)
 		{
-			UIPlayerStatisticsElement playerContainer = GetPlayerContainer(list[j].name);
-			playerContainer.SetData(list[j]);
-			playerContainer.Transform.SetParent(BlueTeamParent);
-			if (j == 0)
-			{
-				playerContainer.Transform.localPosition = Vector3.zero;
-			}
-			else
-			{
-				playerContainer.Transform.localPosition = Vector3.down * 25f * j;
-			}
-			PlayerList.Add(playerContainer);
+			UIPlayerStatisticsElement element = GetPlayerContainer();
+			element.SetData(players[i], players[i].Id == localId);
+			element.Transform.SetParent(parent);
+			element.Transform.localPosition = Vector3.down * 25f * i;
+			PlayerList.Add(element);
 		}
-		for (int k = 0; k < list2.Count; k++)
+	}
+
+	private static int ComparePlayers(NetClient.PlayerInfo a, NetClient.PlayerInfo b)
+	{
+		if (a.Kills != b.Kills)
 		{
-			UIPlayerStatisticsElement playerContainer2 = GetPlayerContainer(list2[k].name);
-			playerContainer2.SetData(list2[k]);
-			playerContainer2.Transform.SetParent(RedTeamParent);
-			if (k == 0)
-			{
-				playerContainer2.Transform.localPosition = Vector3.zero;
-			}
-			else
-			{
-				playerContainer2.Transform.localPosition = Vector3.down * 25f * k;
-			}
-			PlayerList.Add(playerContainer2);
+			return b.Kills.CompareTo(a.Kills);
 		}
+		if (a.Deaths != b.Deaths)
+		{
+			return a.Deaths.CompareTo(b.Deaths);
+		}
+		return string.CompareOrdinal(a.Name, b.Name);
 	}
 
 	public void Close()
@@ -168,23 +151,13 @@ public class UIPlayerStatistics : MonoBehaviour
 		ClearList();
 	}
 
-	private UIPlayerStatisticsElement GetPlayerContainer(string name)
+	private UIPlayerStatisticsElement GetPlayerContainer()
 	{
 		if (PlayerListPool.Count != 0)
 		{
-			UIPlayerStatisticsElement uIPlayerStatisticsElement = null;
-			for (int i = 0; i < PlayerListPool.Count; i++)
-			{
-				if (PlayerListPool[i].PlayerNameLabel.text == name)
-				{
-					uIPlayerStatisticsElement = PlayerListPool[i];
-					PlayerListPool.RemoveAt(i);
-					return uIPlayerStatisticsElement;
-				}
-			}
-			uIPlayerStatisticsElement = PlayerListPool[0];
+			UIPlayerStatisticsElement element = PlayerListPool[0];
 			PlayerListPool.RemoveAt(0);
-			return uIPlayerStatisticsElement;
+			return element;
 		}
 		GameObject gameObject = NGUITools.AddChild(Root, Container);
 		return gameObject.GetComponent<UIPlayerStatisticsElement>();
@@ -199,10 +172,10 @@ public class UIPlayerStatistics : MonoBehaviour
 				PlayerListPool.Add(PlayerList[i]);
 			}
 			PlayerList.Clear();
-			for (int j = 0; j < PlayerListPool.Count; j++)
-			{
-				PlayerListPool[j].Widget.alpha = 0f;
-			}
+		}
+		for (int j = 0; j < PlayerListPool.Count; j++)
+		{
+			PlayerListPool[j].Widget.alpha = 0f;
 		}
 	}
 
@@ -246,41 +219,48 @@ public class UIPlayerStatistics : MonoBehaviour
 
 	public void OnSelectPlayer(UIPlayerStatisticsElement player)
 	{
-		if (player.PlayerInfo != null && player.PlayerInfo.ID != PhotonNetwork.player.ID)
+		if (player == null || player.NetInfo == null)
 		{
-			SelectPlayer = player.PlayerInfo;
-			PlayerInfoPanel.SetActive(true);
-			PlayerInfoNameLabel.text = player.PlayerInfo.name;
-			PlayerInfoPlayfabLabel.text = player.PlayerInfo.GetPlayerID();
-			if (PhotonNetwork.isMasterClient && UIKick.HasKick())
-			{
-				PlayerInfoKickButton.alpha = 1f;
-			}
-			else
-			{
-				PlayerInfoKickButton.alpha = 0.5f;
-			}
-			if (UIGameManager.ChatPlayersIgnore.Contains(SelectPlayer.name))
-			{
-				PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("Off");
-			}
-			else
-			{
-				PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("On");
-			}
+			return;
+		}
+		NetClient client = NetClient.Instance;
+		if (client != null && player.NetInfo.Id == client.PlayerId)
+		{
+			return;
+		}
+		SelectedNetPlayer = player.NetInfo;
+		SelectPlayer = null;
+		PlayerInfoPanel.SetActive(true);
+		PlayerInfoNameLabel.text = SelectedNetPlayer.Name;
+		PlayerInfoPlayfabLabel.text = "#" + SelectedNetPlayer.Id;
+		if (PlayerInfoKickButton != null)
+		{
+			PlayerInfoKickButton.alpha = 0f;
+		}
+		if (UIGameManager.ChatPlayersIgnore.Contains(SelectedNetPlayer.Name))
+		{
+			PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("Off");
+		}
+		else
+		{
+			PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("On");
 		}
 	}
 
 	public void OnChatIgnore()
 	{
-		if (UIGameManager.ChatPlayersIgnore.Contains(SelectPlayer.name))
+		if (SelectedNetPlayer == null)
 		{
-			UIGameManager.ChatPlayersIgnore.Remove(SelectPlayer.name);
+			return;
+		}
+		if (UIGameManager.ChatPlayersIgnore.Contains(SelectedNetPlayer.Name))
+		{
+			UIGameManager.ChatPlayersIgnore.Remove(SelectedNetPlayer.Name);
 			PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("On");
 		}
 		else
 		{
-			UIGameManager.ChatPlayersIgnore.Add(SelectPlayer.name);
+			UIGameManager.ChatPlayersIgnore.Add(SelectedNetPlayer.Name);
 			PlayerChatLabel.text = Localization.Get("Chat") + ": " + Localization.Get("Off");
 		}
 	}
