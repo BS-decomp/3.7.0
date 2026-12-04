@@ -51,3 +51,9 @@ client/crash-*.dmp
 # Compiled Java classes (source lives in java/com)
 java/classes/
 *.class
+
+# Server runtime artifacts (rebuilt from .vlmap + triggers.json)
+*.navcache
+server-test/
+server.bak.*/
+*.bak.*

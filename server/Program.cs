@@ -20,12 +20,22 @@ if (uniqueMaps == 0)
     return 1;
 }
 
+MapRules rules = MapRules.Load(Path.Combine(config.MapsDir, "modes.json"));
+
 Db db = new(config.DbPath);
-NetServer server = new(config, maps, db);
+NetServer server = new(config, maps, db, rules);
 if (!server.Start())
 {
     Console.WriteLine("failed to start udp listener on port " + config.Port);
     return 1;
+}
+
+Bot.Host? bots = null;
+if (config.BotsEnabled)
+{
+    bots = new Bot.Host(maps, rules, "127.0.0.1", config.Port,
+        config.BotsMin, config.BotsMax, config.BotRooms);
+    bots.Start();
 }
 
 using ManualResetEventSlim stop = new(false);
@@ -68,12 +78,15 @@ while (!stop.IsSet)
     if (now >= nextStats)
     {
         nextStats = now + 30;
-        Console.WriteLine($"stats rooms={server.Rooms.Count} players={server.Rooms.PlayerCount} uptime={(int)now}s");
+        Console.WriteLine($"stats rooms={server.Rooms.Count} players={server.Rooms.PlayerCount} uptime={(int)now}s" +
+                          (bots != null ? " bots=" + bots.Status : ""));
+        Console.WriteLine("rooms " + server.Rooms.Describe());
     }
 
     Thread.Sleep(1);
 }
 
+bots?.Stop();
 server.Stop();
 Console.WriteLine("server stopped");
 return 0;

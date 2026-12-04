@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace VlalStrike.Server;
 
 public readonly record struct RoomInfo(int Id, string Name, GameMode Mode, string Map, int Players, int Max, bool HasPassword, RoundState State);
@@ -6,13 +8,15 @@ public sealed class RoomManager
 {
     private readonly Dictionary<string, MapData> _maps;
     private readonly Dictionary<int, Room> _rooms = new();
+    private readonly MapRules _rules;
     private readonly int _maxRooms;
     private int _nextId = 1;
 
-    public RoomManager(Dictionary<string, MapData> maps, int maxRooms)
+    public RoomManager(Dictionary<string, MapData> maps, int maxRooms, MapRules rules)
     {
         _maps = maps;
         _maxRooms = maxRooms;
+        _rules = rules;
     }
 
     public int Count => _rooms.Count;
@@ -41,11 +45,28 @@ public sealed class RoomManager
         return list;
     }
 
+    public string Describe()
+    {
+        StringBuilder sb = new();
+        foreach (RoomInfo room in Snapshot())
+        {
+            if (sb.Length > 0) sb.Append("; ");
+            sb.Append(room.Id).Append(':').Append(room.Mode == GameMode.Zombie ? "Z" : "T")
+              .Append('/').Append(room.Map).Append('(').Append(room.Players).Append('/').Append(room.Max).Append(')');
+        }
+        return sb.ToString();
+    }
+
     public Room? Create(string name, string password, GameMode mode, string mapKey, int maxPlayers, float now)
     {
         if (_rooms.Count >= _maxRooms) return null;
         MapData? map = FindMap(mapKey, mode);
         if (map == null) return null;
+        if (!_rules.Allows(mode, map.Name))
+        {
+            Console.WriteLine($"room denied: {mode} is not adapted to {map.Category}/{map.Name}");
+            return null;
+        }
 
         int id = _nextId++;
         if (_nextId > 1_000_000) _nextId = 1;
@@ -85,12 +106,27 @@ public sealed class RoomManager
     {
         if (!string.IsNullOrWhiteSpace(key))
         {
-            if (_maps.TryGetValue(key, out MapData? exact)) return exact;
-            foreach (KeyValuePair<string, MapData> kv in _maps)
+            MapData? exact = null;
+            if (_maps.TryGetValue(key, out MapData? direct)) exact = direct;
+            else
             {
-                if (kv.Key.EndsWith("/" + key, StringComparison.OrdinalIgnoreCase) ||
-                    kv.Value.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
-                    return kv.Value;
+                foreach (KeyValuePair<string, MapData> kv in _maps)
+                {
+                    if (kv.Key.EndsWith("/" + key, StringComparison.OrdinalIgnoreCase) ||
+                        kv.Value.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        exact = kv.Value;
+                        break;
+                    }
+                }
+            }
+
+            // A named map is only accepted when the mode whitelist allows it.
+            if (exact != null && _rules.Allows(mode, exact.Name)) return exact;
+            if (exact != null)
+            {
+                Console.WriteLine($"map {exact.Name} is not adapted to {mode}, picking a whitelisted map");
+                return null;
             }
         }
 
@@ -99,17 +135,7 @@ public sealed class RoomManager
         foreach (MapData map in _maps.Values)
         {
             if (!seen.Add(map)) continue;
-            if (mode == GameMode.Zombie && map.Category.StartsWith("Zombie", StringComparison.OrdinalIgnoreCase))
-                candidates.Add(map);
-        }
-        if (candidates.Count == 0)
-        {
-            seen.Clear();
-            foreach (MapData map in _maps.Values)
-            {
-                if (!seen.Add(map)) continue;
-                candidates.Add(map);
-            }
+            if (_rules.Allows(mode, map.Name)) candidates.Add(map);
         }
         if (candidates.Count == 0) return null;
         return candidates[Random.Shared.Next(candidates.Count)];

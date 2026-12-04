@@ -84,6 +84,7 @@ public sealed class Player
     public int Rejects;
     public float LastPosLog;
     public float LastCorrectAt;
+    public float NextTeleportAt;
     public Vector3 LastStuckPos;
     public float LastStuckCheck;
     public int StuckChecks;
@@ -475,26 +476,44 @@ public sealed class Room
         float yaw = p.Yaw * MathF.PI / 180f;
         Vector3 forward = new(MathF.Sin(yaw), 0f, MathF.Cos(yaw));
         Vector3 right = new(MathF.Cos(yaw), 0f, -MathF.Sin(yaw));
-        Vector3 target = (forward * wish.Z + right * wish.X) * speed;
 
-        // Match the client controller: about 0.13s response on ground, 0.35s in air.
-        float accel = p.Grounded ? 7.8f : 2.9f;
-        float k = 1f - MathF.Exp(-accel * dt);
-        p.Velocity.X += (target.X - p.Velocity.X) * k;
-        p.Velocity.Z += (target.Z - p.Velocity.Z) * k;
-
-        if ((p.Buttons & Protocol.BtnJump) != 0 && p.Grounded)
+        bool climbing = IsClimbVolume(p.Position);
+        if (climbing)
         {
-            // Match the client's jump: ~1.45 m peak, ~0.76 s air time.
-            p.Velocity.Y = 7.6f;
+            // ClimbSystem is a free-fly volume: gravity is off and movement
+            // follows the camera, including its pitch. Fly slower than a run.
+            float pitchRad = p.Pitch * MathF.PI / 180f;
+            float cp = MathF.Cos(pitchRad);
+            Vector3 fly = new(MathF.Sin(yaw) * cp, -MathF.Sin(pitchRad), MathF.Cos(yaw) * cp);
+            Vector3 target = (fly * wish.Z + right * wish.X) * (speed * 0.42f);
+            float kf = 1f - MathF.Exp(-5f * dt);
+            p.Velocity = Vector3.Lerp(p.Velocity, target, kf);
             p.Grounded = false;
+            Collision.Move(Map, ref p.Position, ref p.Velocity, dt, p.Cache, out _);
         }
+        else
+        {
+            Vector3 target = (forward * wish.Z + right * wish.X) * speed;
 
-        p.Velocity.Y -= 20f * dt;
-        if (p.Velocity.Y < -50f) p.Velocity.Y = -50f;
+            // Match the client controller: about 0.13s response on ground, 0.35s in air.
+            float accel = p.Grounded ? 7.8f : 2.9f;
+            float k = 1f - MathF.Exp(-accel * dt);
+            p.Velocity.X += (target.X - p.Velocity.X) * k;
+            p.Velocity.Z += (target.Z - p.Velocity.Z) * k;
 
-        Collision.Move(Map, ref p.Position, ref p.Velocity, dt, p.Cache, out bool grounded);
-        p.Grounded = grounded;
+            if ((p.Buttons & Protocol.BtnJump) != 0 && p.Grounded)
+            {
+                // Match the client's jump: ~1.45 m peak, ~0.76 s air time.
+                p.Velocity.Y = 7.6f;
+                p.Grounded = false;
+            }
+
+            p.Velocity.Y -= 20f * dt;
+            if (p.Velocity.Y < -50f) p.Velocity.Y = -50f;
+
+            Collision.Move(Map, ref p.Position, ref p.Velocity, dt, p.Cache, out bool grounded);
+            p.Grounded = grounded;
+        }
 
         // Client controllers have a step offset; the server simulation needs one too,
         // otherwise bots cannot use stairs and get stuck on every small ledge.
@@ -577,6 +596,61 @@ public sealed class Room
                 Respawn(p, now);
             }
         }
+
+        if (now >= p.NextTeleportAt) TryTriggerTeleport(p, now);
+    }
+
+    private bool IsClimbVolume(Vector3 position)
+    {
+        foreach (ClimbVolume volume in Map.Climbs)
+        {
+            if (volume.Box.Contains(position, 0.15f)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Server-driven players (bots) walk into triggers, not teleport packets.</summary>
+    private void TryTriggerTeleport(Player p, float now)
+    {
+        foreach (TeleportTrigger trigger in Map.Teleports)
+        {
+            // A destination inside its own volume would bounce forever.
+            if (trigger.Box.Contains(trigger.To, 0.8f)) continue;
+            if (!trigger.Box.Contains(p.Position, 0.35f)) continue;
+            ApplyTeleport(p, trigger, now);
+            return;
+        }
+    }
+
+    /// <summary>Accepts a client teleport only from the matching trigger volume.</summary>
+    private bool TryAcceptTeleport(Player p, Vector3 target, float now)
+    {
+        foreach (TeleportTrigger trigger in Map.Teleports)
+        {
+            if (trigger.Box.Contains(trigger.To, 0.8f)) continue;
+            if (!trigger.Box.Contains(p.Position, 0.6f)) continue;
+            float dx = target.X - trigger.To.X;
+            float dz = target.Z - trigger.To.Z;
+            if (dx * dx + dz * dz > 9f) continue;
+            if (MathF.Abs(target.Y - trigger.To.Y) > 3f) continue;
+            ApplyTeleport(p, trigger, now);
+            return true;
+        }
+        return false;
+    }
+
+    private void ApplyTeleport(Player p, TeleportTrigger trigger, float now)
+    {
+        p.Position = trigger.To;
+        p.Velocity = Vector3.Zero;
+        p.Grounded = false;
+        if (MathF.Abs(trigger.Yaw) > 0.01f) p.Yaw = trigger.Yaw;
+        p.LastPosTime = now;
+        p.NextTeleportAt = now + 1.5f;
+        p.PosDriven = false;
+        SendCorrection(p);
+        if (Verbose)
+            Console.WriteLine($"[pos] teleport {p.Name}#{p.Id} trigger=\"{trigger.Name}\" to=({trigger.To.X:F2},{trigger.To.Y:F2},{trigger.To.Z:F2})");
     }
 
     private void TryFire(Player p, float now)
@@ -776,6 +850,12 @@ public sealed class Room
 
         Vector3 pos = new(x, y, z);
         if (pos.Y < Map.Min.Y - 60f || pos.Y > Map.Max.Y + 200f) return;
+
+        // The client teleports locally when it crosses a TriggerTeleport. The
+        // old code saw a 14 m jump, rejected it and corrected the player back,
+        // which produced hundreds of rejects in a row. Accept it only when the
+        // previous position is inside the matching trigger volume.
+        if (now >= p.NextTeleportAt && TryAcceptTeleport(p, pos, now)) return;
 
         float dt = Math.Clamp(now - p.LastPosTime, 0.001f, 0.5f);
 

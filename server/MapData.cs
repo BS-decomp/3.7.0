@@ -33,6 +33,8 @@ public sealed class MapData
     public int[] ValidSpawns = Array.Empty<int>();
     public Tri[] Solid = Array.Empty<Tri>();
     public Tri[] Triggers = Array.Empty<Tri>();
+    public TeleportTrigger[] Teleports = Array.Empty<TeleportTrigger>();
+    public ClimbVolume[] Climbs = Array.Empty<ClimbVolume>();
     public Bvh Bvh = null!;
 
     public static MapData Load(string path)
@@ -219,6 +221,7 @@ public static class MapStore
                 Console.WriteLine("map load failed " + path + ": " + ex.Message);
             }
         }
+        MapTriggers.Load(root, maps);
         return maps;
     }
 }
