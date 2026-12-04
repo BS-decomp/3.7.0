@@ -34,11 +34,11 @@ public sealed class NetServer
     public float Now => (float)_clock.Elapsed.TotalSeconds;
     public RoomManager Rooms => _rooms;
 
-    public NetServer(Config config, Dictionary<string, MapData> maps, Db db)
+    public NetServer(Config config, Dictionary<string, MapData> maps, Db db, MapRules rules)
     {
         _config = config;
         _db = db;
-        _rooms = new RoomManager(maps, config.MaxRooms);
+        _rooms = new RoomManager(maps, config.MaxRooms, rules);
         _listener = new EventBasedNetListener();
         _net = new NetManager(_listener)
         {

@@ -10,6 +10,13 @@ public sealed class Config
     public int TickRate = 30;
     public bool Verbose;
 
+    // Built-in bots. The server owns them, so a restart brings the rooms back
+    // without a separate --bot process.
+    public bool BotsEnabled = true;
+    public int BotsMin = 90;
+    public int BotsMax = 120;
+    public int BotRooms = 15;
+
     public static Config Parse(string[] args)
     {
         Config config = new();
@@ -40,13 +47,27 @@ public sealed class Config
                 case "--max-rooms": config.MaxRooms = int.TryParse(Next(), out int maxRooms) ? maxRooms : config.MaxRooms; break;
                 case "--tick": config.TickRate = Math.Clamp(int.TryParse(Next(), out int tick) ? tick : config.TickRate, 10, 60); break;
                 case "--verbose": config.Verbose = true; break;
+                case "--bots-min": config.BotsMin = Math.Max(0, int.TryParse(Next(), out int botsMin) ? botsMin : config.BotsMin); break;
+                case "--bots-max": config.BotsMax = Math.Max(0, int.TryParse(Next(), out int botsMax) ? botsMax : config.BotsMax); break;
+                case "--bot-rooms": config.BotRooms = Math.Clamp(int.TryParse(Next(), out int botRooms) ? botRooms : config.BotRooms, 1, 64); break;
+                case "--no-bots": config.BotsEnabled = false; break;
+                case "--bots":
+                    config.BotsEnabled = !int.TryParse(Next(), out int bots) || bots > 0;
+                    if (bots > 0)
+                    {
+                        config.BotsMin = bots;
+                        config.BotsMax = bots;
+                    }
+                    break;
                 case "--help":
                 case "-h":
-                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --verbose");
+                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --bots-min 90 --bots-max 120 --bot-rooms 15 --no-bots --verbose");
                     Environment.Exit(0);
                     break;
             }
         }
+
+        if (config.BotsMax < config.BotsMin) config.BotsMax = config.BotsMin;
         return config;
     }
 }
