@@ -37,7 +37,7 @@ public class InRoomChat : Photon.MonoBehaviour
 		{
 			if (!string.IsNullOrEmpty(inputLine))
 			{
-				base.photonView.RPC("Chat", PhotonTargets.All, inputLine);
+				SendChatLine(inputLine);
 				inputLine = string.Empty;
 				GUI.FocusControl(string.Empty);
 				return;
@@ -58,7 +58,7 @@ public class InRoomChat : Photon.MonoBehaviour
 		inputLine = GUILayout.TextField(inputLine);
 		if (GUILayout.Button("Send", GUILayout.ExpandWidth(false)))
 		{
-			base.photonView.RPC("Chat", PhotonTargets.All, inputLine);
+			SendChatLine(inputLine);
 			inputLine = string.Empty;
 			GUI.FocusControl(string.Empty);
 		}
@@ -75,6 +75,21 @@ public class InRoomChat : Photon.MonoBehaviour
 			text = (string.IsNullOrEmpty(mi.sender.name) ? ("player " + mi.sender.ID) : mi.sender.name);
 		}
 		messages.Add(text + ": " + newLine);
+	}
+
+	private void SendChatLine(string line)
+	{
+		if (string.IsNullOrEmpty(line))
+		{
+			return;
+		}
+		NetClient client = NetClient.Instance;
+		if (client != null && client.IsReady)
+		{
+			client.SendChat(line);
+			return;
+		}
+		base.photonView.RPC("Chat", PhotonTargets.All, line);
 	}
 
 	public void AddLine(string newLine)

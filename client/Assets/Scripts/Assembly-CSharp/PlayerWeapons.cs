@@ -406,6 +406,12 @@ public class PlayerWeapons : MonoBehaviour
 				break;
 			}
 			m_PlayerInput.Controller.SetWeapon(selectedWeaponData.WeaponID);
+			int weaponId = (int)selectedWeaponData.WeaponID;
+			NetClient client = NetClient.Instance;
+			if (client != null && client.IsReady)
+			{
+				client.SendWeapon((byte)((int)weapon - 1), weaponId, AccountManager.GetWeaponSkinSelected(weaponId));
+			}
 		}
 	}
 

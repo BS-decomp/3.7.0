@@ -387,6 +387,14 @@ public class GameManager : Photon.MonoBehaviour
 		}
 	}
 
+	public static void NetSetRoundState(RoundState state)
+	{
+		if (instance != null)
+		{
+			instance.State = state;
+		}
+	}
+
 	public static void UpdateScore(PhotonPlayer player)
 	{
 		instance.photonView.RPC("PhotonUpdateScore", player, (int)MaxScore, (int)BlueScore, (int)RedScore);
@@ -512,18 +520,8 @@ public class GameManager : Photon.MonoBehaviour
 	private void UpdatePing()
 	{
 		PhotonNetwork.player.UpdatePing();
-		if ((float)Controller.PlayerInput.FPController.FPS > 62.1575f)
-		{
-			Application.Quit();
-		}
-		if (CheckValue[0] > 61.4537f || CheckValue[1] < 999.25433f)
-		{
-			Application.Quit();
-		}
-		if (CheckValue[2] > 1601.5781f || CheckValue[2] < 1599.429f)
-		{
-			Application.Quit();
-		}
+		// Server-authoritative build: the original client-side FPS/value kill switch
+		// is disabled, otherwise fast devices quit the match by themselves.
 	}
 
 	private void OnApplicationPause(bool pauseStatus)

@@ -49,6 +49,14 @@ public class mPopUp : MonoBehaviour
 
 	private static mPopUp instance;
 
+	public static bool IsReady
+	{
+		get
+		{
+			return instance != null && instance.InputField != null;
+		}
+	}
+
 	private void Awake()
 	{
 		instance = this;
@@ -144,6 +152,12 @@ public class mPopUp : MonoBehaviour
 
 	public static void ShowInput(string text, string title, int limit, UIInput.KeyboardType keyboardType, Action callbackInput, Action callbackChange, string button1Text, Action callbackButton1, string button2Text, Action callbackButton2)
 	{
+		if (instance == null || instance.InputField == null)
+		{
+			Debug.LogWarning("[Net] mPopUp is not ready");
+			VlalLog.Info("popup:not-ready");
+			return;
+		}
 		instance.Clear();
 		instance.InputPanel.SetActive(true);
 		instance.InputTextLabel.text = text;

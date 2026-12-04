@@ -28,11 +28,15 @@ public class mPlayerData : MonoBehaviour
 
 	private void AccountUpdate()
 	{
+		VlalLog.Info("pdata:begin");
 		PlayerNameLabel.text = AccountManager.AccountName;
+		VlalLog.Info("pdata:name");
 		PlayerLevelLabel.text = AccountManager.GetLevel().ToString();
 		PlayerXP.value = (float)AccountManager.GetXP() / (float)AccountManager.GetMaxXP();
+		VlalLog.Info("pdata:level");
 		MoneyLabel.text = AccountManager.GetMoney().ToString("n0");
 		GoldLabel.text = AccountManager.GetGold().ToString("n0");
+		VlalLog.Info("pdata:money");
 		int money = AccountManager.GetMoney();
 		if (money < 5000)
 		{
@@ -67,5 +71,6 @@ public class mPlayerData : MonoBehaviour
 		{
 			GoldTexture.mainTexture = GoldTextures[3];
 		}
+		VlalLog.Info("pdata:end");
 	}
 }

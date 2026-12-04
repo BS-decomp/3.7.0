@@ -100,6 +100,14 @@ public class PlayerInput : MonoBehaviour
 
 	private bool isJump;
 
+	public bool IsJump
+	{
+		get
+		{
+			return isJump;
+		}
+	}
+
 	private bool Sound;
 
 	private vp_Timer.Handle MoveTimer = new vp_Timer.Handle();

@@ -1,0 +1,697 @@
+using System;
+using System.Collections.Generic;
+using LiteNetLib;
+using LiteNetLib.Utils;
+using UnityEngine;
+
+public sealed class NetPlayers : MonoBehaviour
+{
+	private sealed class Remote
+	{
+		public ushort Id;
+		public GameObject Root;
+		public PlayerSkin Skin;
+		public Vector3 Position;
+		public float Yaw;
+		public float Pitch;
+		public bool Alive = true;
+		public bool Zombie;
+		public int WeaponSlot = -1;
+		public int WeaponId = -1;
+		public int WeaponSkinId;
+		public int SkinId;
+		public byte Team;
+		public int Health;
+		public int MaxHealth;
+	}
+
+	public static NetPlayers Instance { get; private set; }
+
+	private readonly Dictionary<ushort, Remote> _remotes = new Dictionary<ushort, Remote>();
+	private PlayerInput _local;
+	private GameObject _prefab;
+	private float _nextSend;
+	private uint _seq;
+	private int _lastHealth = -1;
+	private Vector3 _lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+	private float _nextPosLog;
+	private int _lastBlue = -1;
+	private int _lastRed = -1;
+	private int _lastTimerSec = -1;
+	private byte _lastRoundState = 255;
+	private float _nextScoreAt;
+	private readonly HashSet<ushort> _weaponLogged = new HashSet<ushort>();
+
+	private void Awake()
+	{
+		Instance = this;
+		UnityEngine.Object.DontDestroyOnLoad(base.gameObject);
+	}
+
+	private void OnLevelWasLoaded(int level)
+	{
+		ClearRemotes();
+		_local = null;
+		_lastHealth = -1;
+		_lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+		_lastBlue = -1;
+		_lastRed = -1;
+		_lastTimerSec = -1;
+		_lastRoundState = 255;
+	}
+
+	private void OnDestroy()
+	{
+		if (Instance == this)
+		{
+			Instance = null;
+		}
+		ClearRemotes();
+	}
+
+	public void ClearRemotes()
+	{
+		foreach (Remote r in _remotes.Values)
+		{
+			if (r.Root != null)
+			{
+				UnityEngine.Object.Destroy(r.Root);
+			}
+		}
+		_remotes.Clear();
+	}
+
+	private void Update()
+	{
+		NetClient client = NetClient.Instance;
+		if (client == null || !client.IsReady)
+		{
+			return;
+		}
+		float now = Time.unscaledTime;
+		if (now < _nextSend)
+		{
+			return;
+		}
+		_nextSend = now + 1f / 30f;
+
+		if (_local == null)
+		{
+			try
+			{
+				ControllerManager controller = GameManager.GetController();
+				if (controller != null)
+				{
+					_local = controller.PlayerInput;
+				}
+			}
+			catch (Exception)
+			{
+				_local = null;
+			}
+			if (_local == null)
+			{
+				return;
+			}
+			_lastHealth = -1;
+			_lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+			Debug.Log("[Net] local input ready pos=" + _local.transform.position);
+		}
+
+		Vector3 move = _local.MoveAxis;
+		float yaw = _local.FPCamera != null ? _local.FPCamera.Yaw : 0f;
+		float pitch = _local.FPCamera != null ? _local.FPCamera.Pitch : 0f;
+
+		byte buttons = 0;
+		if (_local.IsJump)
+		{
+			buttons |= NetProtocol.BtnJump;
+		}
+		if (_local.PlayerWeapon != null && _local.PlayerWeapon.isFire)
+		{
+			buttons |= NetProtocol.BtnFire;
+		}
+
+		Vector3 position = _local.transform.position;
+		client.SendInput(_seq++, move.x, move.y, yaw, pitch, buttons);
+		client.SendPos(position, yaw, pitch);
+	}
+
+	public void OnCorrection(Vector3 pos, float yaw)
+	{
+		if (_local == null)
+		{
+			return;
+		}
+		try
+		{
+			Vector3 before = _local.transform.position;
+			_local.FPController.SetPosition(pos);
+			if (_local.FPCamera != null)
+			{
+				_local.FPCamera.SetRotation(new Vector3(0f, yaw, 0f));
+			}
+			_lastHealth = -1;
+			_lastServerPos = pos;
+			Debug.Log("[Net] correction from=(" + Fmt(before) + ") to=(" + Fmt(pos) + ") d=" + (before - pos).magnitude.ToString("F2"));
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Net] correction: " + e.Message);
+		}
+	}
+
+	public void OnSnapshot(NetPacketReader reader)
+	{
+		NetClient client = NetClient.Instance;
+		if (client == null)
+		{
+			return;
+		}
+
+		reader.GetUInt();
+		reader.GetFloat();
+		byte state = reader.GetByte();
+		int blue = reader.GetUShort();
+		int red = reader.GetUShort();
+		float timer = reader.GetFloat();
+		int count = reader.GetByte();
+		ushort myId = client.PlayerId;
+		ApplyScore(state, blue, red, timer);
+
+		for (int i = 0; i < count; i++)
+		{
+			ushort id = reader.GetUShort();
+			byte flags = reader.GetByte();
+			byte team = reader.GetByte();
+			float x = reader.GetFloat();
+			float y = reader.GetFloat();
+			float z = reader.GetFloat();
+			float yaw = reader.GetFloat();
+			float pitch = reader.GetFloat();
+			ushort health = reader.GetUShort();
+			byte slot = reader.GetByte();
+			int weaponId = reader.GetUShort();
+			int weaponSkin = reader.GetUShort();
+			reader.GetUShort();
+			reader.GetUShort();
+
+			bool alive = (flags & 1) != 0;
+			bool zombie = (flags & 2) != 0;
+			Vector3 pos = new Vector3(x, y, z);
+			try
+			{
+				if (id == myId)
+				{
+					ApplyLocal(pos, health, alive);
+				}
+				else
+				{
+					ApplyRemote(id, flags, team, pos, yaw, pitch, slot, weaponId, weaponSkin, health, zombie, alive);
+				}
+			}
+			catch (Exception e)
+			{
+				Debug.LogWarning("[Net] player " + id + " update: " + e.Message);
+			}
+		}
+	}
+
+	private void ApplyLocal(Vector3 pos, ushort health, bool alive)
+	{
+		if (_local == null || !alive)
+		{
+			return;
+		}
+		if (_lastHealth != health)
+		{
+			_lastHealth = health;
+			_local.SetHealth(health);
+		}
+
+		Vector3 current = _local.transform.position;
+		float d = (current - pos).magnitude;
+		bool serverMoved = _lastServerPos.x == float.MaxValue || (pos - _lastServerPos).magnitude >= 0.05f;
+		if ((serverMoved || d >= 0.25f) && Time.unscaledTime >= _nextPosLog)
+		{
+			_nextPosLog = Time.unscaledTime + 0.1f;
+			_lastServerPos = pos;
+			Debug.Log("[pos] local=(" + Fmt(current) + ") server=(" + Fmt(pos) + ") d=" + d.ToString("F2"));
+		}
+	}
+
+	private void ApplyRemote(ushort id, byte flags, byte team, Vector3 pos, float yaw, float pitch, byte slot, int weaponId, int weaponSkin, ushort health, bool zombie, bool alive)
+	{
+		Remote r;
+		if (!_remotes.TryGetValue(id, out r))
+		{
+			r = Spawn(id, pos, yaw);
+			if (r == null)
+			{
+				return;
+			}
+		}
+
+		r.Health = health;
+		if (r.Zombie != zombie)
+		{
+			r.Zombie = zombie;
+			if (r.Skin != null)
+			{
+				r.Skin.PlayerSkinID = zombie ? 99 : 0;
+				r.Skin.UpdateSkin();
+			}
+			r.WeaponSlot = -1;
+			Debug.Log("[Net] remote " + id + " zombie=" + zombie);
+		}
+
+		if (r.Alive != alive)
+		{
+			r.Alive = alive;
+			if (alive)
+			{
+				ShowRemote(r, pos, yaw);
+			}
+			else
+			{
+				HideRemote(r);
+			}
+			Debug.Log("[Net] remote " + id + " alive=" + alive);
+		}
+		if (!alive || r.Skin == null)
+		{
+			return;
+		}
+
+		if (r.Team != team)
+		{
+			r.Team = team;
+			r.Skin.PlayerTeam = (Team)team;
+			r.Skin.UpdateSkin();
+		}
+
+		float speed = (pos - r.Position).magnitude * 30f;
+		float signed = 0f;
+		if (speed > 0.2f)
+		{
+			Vector3 dir = (pos - r.Position).normalized;
+			float yawRad = yaw * Mathf.PI / 180f;
+			Vector3 forward = new Vector3(Mathf.Sin(yawRad), 0f, Mathf.Cos(yawRad));
+			signed = Vector3.Dot(dir, forward) >= 0f ? speed : -speed;
+		}
+		r.Position = pos;
+		r.Yaw = yaw;
+		r.Pitch = pitch;
+
+		r.Skin.PhotonPosition = pos;
+		r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
+		r.Skin.SetPosition(pos);
+		r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
+		r.Skin.SetMove(Mathf.Clamp(signed, -8f, 8f));
+		r.Skin.SetGrounded((flags & 4) != 0);
+		r.Skin.SetRotate(0f - (float)Math.Round(pitch / 60f, 1));
+
+		if (r.WeaponSlot != slot || r.WeaponId != weaponId || r.WeaponSkinId != weaponSkin)
+		{
+			r.WeaponSlot = slot;
+			r.WeaponId = weaponId;
+			r.WeaponSkinId = weaponSkin;
+			ApplyRemoteWeapon(r, slot, weaponId, weaponSkin);
+		}
+	}
+
+	private void ShowRemote(Remote r, Vector3 pos, float yaw)
+	{
+		if (r.Root != null)
+		{
+			r.Root.SetActive(true);
+		}
+		if (r.Skin != null)
+		{
+			r.Skin.gameObject.SetActive(true);
+			r.Skin.Dead = false;
+			if (r.Skin.PlayerRagdoll != null)
+			{
+				r.Skin.PlayerRagdoll.Deactive();
+			}
+			r.Skin.SetPosition(pos);
+			r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
+			r.Skin.PhotonPosition = pos;
+			r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
+		}
+	}
+
+	private void HideRemote(Remote r)
+	{
+		if (r.Root != null)
+		{
+			r.Root.SetActive(false);
+		}
+	}
+
+	private void ApplyRemoteWeapon(Remote r, byte slot, int weaponId, int skinId)
+	{
+		if (r == null || r.Skin == null)
+		{
+			return;
+		}
+		try
+		{
+			WeaponType weapon = null;
+			if (weaponId > 0)
+			{
+				weapon = WeaponManager.GetWeapon(weaponId);
+			}
+			if (weapon == null)
+			{
+				if (slot == 0)
+				{
+					weapon = WeaponManager.GetKnifeType();
+				}
+				else if (slot == 1)
+				{
+					weapon = WeaponManager.GetPistolType();
+				}
+				else
+				{
+					weapon = WeaponManager.GetRifleType();
+				}
+			}
+			if (weapon != null && !string.IsNullOrEmpty(weapon.WeaponName))
+			{
+				r.Skin.SetWeapon(weapon, skinId, -1);
+			}
+		}
+		catch (Exception e)
+		{
+			if (_weaponLogged.Add(r.Id))
+			{
+				Debug.LogWarning("[Net] remote " + r.Id + " weapon id=" + weaponId + " skin=" + skinId + " slot=" + slot + ": " + e.Message);
+			}
+		}
+	}
+
+	public void OnWeapon(ushort id, byte slot, int weaponId, int skinId)
+	{
+		Remote r;
+		if (_remotes.TryGetValue(id, out r))
+		{
+			r.WeaponSlot = slot;
+			r.WeaponId = weaponId;
+			r.WeaponSkinId = skinId;
+			ApplyRemoteWeapon(r, slot, weaponId, skinId);
+		}
+	}
+
+	public void OnShot(ushort id, byte slot, Vector3 origin, Vector3 dir, Vector3 hit, int weaponId = 0, int skinId = 0)
+	{
+		Remote r;
+		if (!_remotes.TryGetValue(id, out r) || r.Skin == null || !r.Alive)
+		{
+			return;
+		}
+		try
+		{
+			if (dir.sqrMagnitude > 0.001f)
+			{
+				float shotYaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+				r.Skin.SetRotation(new Vector3(0f, shotYaw, 0f));
+			}
+			if (weaponId > 0 || slot != r.WeaponSlot)
+			{
+				r.WeaponSlot = slot;
+				r.WeaponId = weaponId;
+				r.WeaponSkinId = skinId;
+				ApplyRemoteWeapon(r, slot, weaponId, skinId);
+			}
+			r.Skin.Fire();
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Net] remote shot: " + e.Message);
+		}
+	}
+
+	public void OnDeath(ushort id)
+	{
+		Remote r;
+		if (!_remotes.TryGetValue(id, out r))
+		{
+			return;
+		}
+		r.Alive = false;
+		HideRemote(r);
+		Debug.Log("[Net] remote " + id + " died");
+	}
+
+	public void OnRespawn(ushort id, byte team, bool zombie, ushort health, ushort maxHealth, byte slot, Vector3 pos, float yaw)
+	{
+		Remote r;
+		if (!_remotes.TryGetValue(id, out r))
+		{
+			r = Spawn(id, pos, yaw);
+			if (r == null)
+			{
+				return;
+			}
+		}
+		r.Alive = true;
+		r.Team = team;
+		r.Zombie = zombie;
+		r.Health = health;
+		r.MaxHealth = maxHealth;
+		r.WeaponSlot = -1;
+		r.WeaponId = -1;
+		r.Position = pos;
+		r.Yaw = yaw;
+		ShowRemote(r, pos, yaw);
+		if (r.Skin != null)
+		{
+			r.Skin.PlayerTeam = (Team)team;
+			r.Skin.PlayerSkinID = zombie ? 99 : 0;
+			r.Skin.UpdateSkin();
+			r.Skin.SetPosition(pos);
+			r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
+			r.Skin.PhotonPosition = pos;
+			r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
+			r.Skin.SetMove(0f);
+		}
+		Debug.Log("[Net] remote " + id + " respawn team=" + team + " zombie=" + zombie + " hp=" + health + " pos=(" + Fmt(pos) + ")");
+	}
+
+	public void SyncPlayers(List<NetClient.PlayerInfo> players)
+	{
+		if (players == null)
+		{
+			return;
+		}
+		if (Application.loadedLevelName == "Menu" || Application.loadedLevelName == "MainTutorial" || Application.loadedLevelName == "Shooting Range")
+		{
+			return;
+		}
+		HashSet<ushort> seen = new HashSet<ushort>();
+		NetClient client = NetClient.Instance;
+		for (int i = 0; i < players.Count; i++)
+		{
+			NetClient.PlayerInfo info = players[i];
+			if (client != null && info.Id == client.PlayerId)
+			{
+				continue;
+			}
+			seen.Add(info.Id);
+			Remote r;
+			if (!_remotes.TryGetValue(info.Id, out r))
+			{
+				Vector3 pos = client != null ? client.Spawn : Vector3.zero;
+				r = Spawn(info.Id, pos, 0f);
+				if (r == null)
+				{
+					continue;
+				}
+				r.Alive = false;
+				if (r.Root != null)
+				{
+					r.Root.SetActive(false);
+				}
+				VlalLog.Info("sync remote id=" + info.Id + " name=" + info.Name + " team=" + info.Team);
+			}
+			if (r.Team != info.Team)
+			{
+				r.Team = info.Team;
+				if (r.Skin != null)
+				{
+					r.Skin.PlayerTeam = (Team)info.Team;
+					r.Skin.UpdateSkin();
+				}
+			}
+		}
+
+		List<ushort> remove = null;
+		foreach (ushort id in _remotes.Keys)
+		{
+			if (!seen.Contains(id))
+			{
+				if (remove == null)
+				{
+					remove = new List<ushort>();
+				}
+				remove.Add(id);
+			}
+		}
+		if (remove != null)
+		{
+			for (int i = 0; i < remove.Count; i++)
+			{
+				Remote r = _remotes[remove[i]];
+				if (r.Root != null)
+				{
+					UnityEngine.Object.Destroy(r.Root);
+				}
+				_remotes.Remove(remove[i]);
+				Debug.Log("[Net] remote " + remove[i] + " left");
+			}
+		}
+	}
+
+	private Remote Spawn(ushort id, Vector3 pos, float yaw)
+	{
+		if (_prefab == null)
+		{
+			_prefab = Resources.Load<GameObject>("player/ControllerManager");
+			if (_prefab == null)
+			{
+				_prefab = Resources.Load<GameObject>("Player/ControllerManager");
+			}
+		}
+		if (_prefab == null)
+		{
+			Debug.LogWarning("[Net] remote prefab not found (player/ControllerManager)");
+			return null;
+		}
+
+		GameObject root;
+		ControllerManager.ForceRemote = true;
+		try
+		{
+			root = UnityEngine.Object.Instantiate(_prefab, Vector3.zero, Quaternion.identity);
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Net] remote spawn: " + e.Message);
+			ControllerManager.ForceRemote = false;
+			return null;
+		}
+		ControllerManager.ForceRemote = false;
+
+		root.name = "Remote " + id;
+		root.transform.position = pos;
+		root.transform.rotation = Quaternion.Euler(0f, yaw, 0f);
+		ControllerManager controller = root.GetComponent<ControllerManager>();
+		PlayerSkin skin = controller != null ? controller.PlayerSkin : null;
+		if (skin == null)
+		{
+			skin = root.GetComponentInChildren<PlayerSkin>(true);
+		}
+		if (skin == null && GameSettings.instance != null && GameSettings.instance.PlayerSkin != null)
+		{
+			GameObject skinObject = UnityEngine.Object.Instantiate(GameSettings.instance.PlayerSkin, root.transform);
+			skinObject.transform.localPosition = Vector3.zero;
+			skin = skinObject.GetComponent<PlayerSkin>();
+			if (controller != null)
+			{
+				controller.PlayerSkin = skin;
+			}
+		}
+		if (skin == null)
+		{
+			Debug.LogWarning("[Net] remote skin missing");
+			VlalLog.Info("remote skin missing id=" + id);
+			UnityEngine.Object.Destroy(root);
+			return null;
+		}
+		skin.PlayerTeam = (Team)1;
+		skin.PlayerSkinID = 0;
+		try
+		{
+			skin.UpdateSkin();
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Net] remote skin update: " + e.Message);
+			VlalLog.Info("remote skin update error id=" + id + ": " + e.Message);
+		}
+		skin.SetPosition(pos);
+		skin.SetRotation(new Vector3(0f, yaw, 0f));
+
+		skin.gameObject.SetActive(true);
+		skin.Dead = false;
+		if (skin.PlayerRagdoll != null)
+		{
+			skin.PlayerRagdoll.Deactive();
+		}
+		root.SetActive(true);
+
+		Remote remote = new Remote();
+		remote.Id = id;
+		remote.Root = root;
+		remote.Skin = skin;
+		remote.Position = pos;
+		remote.Yaw = yaw;
+		_remotes[id] = remote;
+		Debug.Log("[Net] remote " + id + " spawned at (" + Fmt(pos) + ")");
+		VlalLog.Info("remote spawn id=" + id + " pos=(" + Fmt(pos) + ") skin=" + (skin != null) + " renderer=" + (skin.PlayerRenderer != null) + " enabled=" + (skin.PlayerRenderer != null && skin.PlayerRenderer.enabled) + " active=" + skin.gameObject.activeInHierarchy + " atlas=" + (skin.PlayerAtlas != null));
+		return remote;
+	}
+
+	private void ApplyScore(byte state, int blue, int red, float timer)
+	{
+		if (Time.unscaledTime < _nextScoreAt)
+		{
+			return;
+		}
+		_nextScoreAt = Time.unscaledTime + 0.25f;
+		if (UIGameManager.instance == null)
+		{
+			return;
+		}
+		try
+		{
+			int max = 100;
+			NetClient client = NetClient.Instance;
+			if (client != null && client.RoomMode == (byte)GameMode.ZombieSurvival)
+			{
+				max = 20;
+			}
+			if (blue != _lastBlue || red != _lastRed)
+			{
+				if (_lastBlue < 0)
+				{
+					UIGameManager.SetActiveScore(true, max);
+				}
+				UIGameManager.UpdateScoreLabel(max, blue, red);
+				_lastBlue = blue;
+				_lastRed = red;
+			}
+			int seconds = Mathf.Max(0, Mathf.CeilToInt(timer));
+			if (seconds != _lastTimerSec)
+			{
+				_lastTimerSec = seconds;
+				UIGameManager.StartScoreTimer(timer, null);
+			}
+			if (state != _lastRoundState)
+			{
+				_lastRoundState = state;
+				GameManager.NetSetRoundState((RoundState)state);
+			}
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[Net] score: " + e.Message);
+		}
+	}
+
+	private static string Fmt(Vector3 v)
+	{
+		return v.x.ToString("F2") + "," + v.y.ToString("F2") + "," + v.z.ToString("F2");
+	}
+}

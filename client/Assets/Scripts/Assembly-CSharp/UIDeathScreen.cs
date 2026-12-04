@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 public class UIDeathScreen : MonoBehaviour
@@ -25,35 +26,79 @@ public class UIDeathScreen : MonoBehaviour
 
 	public static void Show(DamageInfo damageInfo)
 	{
-		if (damageInfo.PlayerID != -1 && damageInfo.PlayerID != PhotonNetwork.player.ID)
+		if (damageInfo.PlayerID == -1 || damageInfo.PlayerID == PhotonNetwork.player.ID)
 		{
-			if (instance.Timer.Active)
-			{
-				instance.Timer.Cancel();
-				instance.Panel.alpha = 0f;
-			}
-			TweenAlpha.Begin(instance.Panel.cachedGameObject, 0.2f, 1f);
-			instance.PlayerLabel.text = PhotonPlayer.Find(damageInfo.PlayerID).name;
-			instance.DamageLabel.text = Localization.Get("Damage") + ": " + damageInfo.Damage + "  [" + (int)Vector3.Distance(damageInfo.AttackPosition, PlayerInput.instance.PlayerTransform.position) + "m]";
-			instance.HeadshotLabel.text = ((!damageInfo.HeadShot) ? string.Empty : Localization.Get("Headshot"));
-			instance.SetWeaponData(damageInfo);
-			vp_Timer.In(3f, () =>
-			{
-				TweenAlpha.Begin(instance.Panel.cachedGameObject, 0.2f, 0f);
-			}, instance.Timer);
+			return;
 		}
+		PhotonPlayer attacker = PhotonPlayer.Find(damageInfo.PlayerID);
+		string attackerName = attacker != null ? attacker.name : "Player";
+		Show(attackerName, damageInfo.Damage, damageInfo.HeadShot, damageInfo.WeaponID, damageInfo.AttackPosition);
 	}
 
-	private void SetWeaponData(DamageInfo damageInfo)
+	public static void Show(string attackerName, int damage, bool headshot, int weaponId, Vector3 attackPosition)
 	{
-		WeaponType weapon = WeaponManager.GetWeapon(damageInfo.WeaponID);
-		WeaponShopData.WeaponSkin weaponSkin = WeaponManager.GetWeaponSkin(damageInfo.WeaponID, damageInfo.WeaponSkinID);
-		WeaponLabel.text = string.Concat(weapon.WeaponName, " | ", weaponSkin.SkinName);
-		WeaponLabel.color = GetWeaponSkinRarityColor(weaponSkin.Rarity);
-		WeaponTexture.mainTexture = weaponSkin.Source;
-		WeaponTexture.width = (int)GameSettings.instance.CaseSize[(int)weapon.WeaponID - 1].x;
-		WeaponTexture.height = (int)GameSettings.instance.CaseSize[(int)weapon.WeaponID - 1].y;
-		WeaponTexture.uvRect = GameSettings.instance.CaseUVRect[(int)weapon.WeaponID - 1];
+		Show(attackerName, damage, headshot, weaponId, 0, attackPosition);
+	}
+
+	public static void Show(string attackerName, int damage, bool headshot, int weaponId, int skinId, Vector3 attackPosition)
+	{
+		if (instance == null)
+		{
+			return;
+		}
+		if (instance.Timer.Active)
+		{
+			instance.Timer.Cancel();
+			instance.Panel.alpha = 0f;
+		}
+		TweenAlpha.Begin(instance.Panel.cachedGameObject, 0.2f, 1f);
+		instance.PlayerLabel.text = attackerName;
+		string distance = string.Empty;
+		try
+		{
+			if (attackPosition != Vector3.zero && PlayerInput.instance != null)
+			{
+				distance = "  [" + (int)Vector3.Distance(attackPosition, PlayerInput.instance.PlayerTransform.position) + "m]";
+			}
+		}
+		catch (Exception)
+		{
+		}
+		instance.DamageLabel.text = Localization.Get("Damage") + ": " + damage + distance;
+		instance.HeadshotLabel.text = headshot ? Localization.Get("Headshot") : string.Empty;
+		instance.SetWeaponData(weaponId, skinId);
+		vp_Timer.In(3f, () =>
+		{
+			TweenAlpha.Begin(instance.Panel.cachedGameObject, 0.2f, 0f);
+		}, instance.Timer);
+	}
+
+	private void SetWeaponData(int weaponId, int skinId)
+	{
+		try
+		{
+			WeaponType weapon = WeaponManager.GetWeapon(weaponId);
+			WeaponShopData.WeaponSkin weaponSkin = WeaponManager.GetWeaponSkin(weaponId, skinId);
+			if (weaponSkin == null)
+			{
+				weaponSkin = WeaponManager.GetWeaponSkin(weaponId, 0);
+			}
+			WeaponLabel.text = string.Concat(weapon.WeaponName, " | ", weaponSkin.SkinName);
+			WeaponLabel.color = GetWeaponSkinRarityColor(weaponSkin.Rarity);
+			WeaponTexture.mainTexture = weaponSkin.Source;
+			int index = (int)weapon.WeaponID - 1;
+			if (index >= 0 && index < GameSettings.instance.CaseSize.Count)
+			{
+				WeaponTexture.width = (int)GameSettings.instance.CaseSize[index].x;
+				WeaponTexture.height = (int)GameSettings.instance.CaseSize[index].y;
+				WeaponTexture.uvRect = GameSettings.instance.CaseUVRect[index];
+			}
+		}
+		catch (Exception e)
+		{
+			Debug.LogWarning("[DeathScreen] weapon " + weaponId + "/" + skinId + ": " + e.Message);
+			WeaponLabel.text = string.Empty;
+		}
 	}
 
 	private Color GetWeaponSkinRarityColor(int rarity)

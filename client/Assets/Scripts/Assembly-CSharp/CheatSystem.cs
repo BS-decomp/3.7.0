@@ -324,12 +324,12 @@ public class CheatSystem : MonoBehaviour
 			return;
 		}
 		AntiSpeedHack.detectListener = (OnDetectListener)Delegate.Combine(AntiSpeedHack.detectListener, new OnDetectListener(Quit));
-		OnApplicationFocus(true);
-		CheckDevicesBans();
+		VlalLog.Info("cheat:start firebase-disabled");
 	}
 
 	private void Quit()
 	{
+		VlalLog.Info("cheat:quit");
 		if (PhotonNetwork.inRoom)
 		{
 			UIGameManager.instance.OnExitServer();
@@ -348,28 +348,8 @@ public class CheatSystem : MonoBehaviour
 
 	private void UpdateTime(double serverTime)
 	{
-		double time = PhotonNetwork.time;
-		if (serverTime + 1.0 > time)
-		{
-			falsePositives = 0;
-			if (serverTime - time >= 1.0)
-			{
-				++serverFalsePositives;
-				if ((int)serverFalsePositives >= 3)
-				{
-					PlayerPrefs.SetString("KickInfo", Localization.Get("ServerAdminSpeedHack"));
-					Quit();
-				}
-			}
-		}
-		else
-		{
-			++falsePositives;
-			if ((int)falsePositives >= 3)
-			{
-				Quit();
-			}
-		}
+		// Server-authoritative build: the client cannot judge server time.
+		// The original check compared milliseconds with seconds and quit after 30s.
 	}
 
 	private void OnLevelWasLoaded(int level)
@@ -412,7 +392,7 @@ public class CheatSystem : MonoBehaviour
 
 	private void CheckDevicesBansFailed(string json)
 	{
-		CheckDevicesBans();
+		VlalLog.Info("firebase:fail " + json);
 	}
 
 	private void CheckDevicesBansOnClick(DialogInterface dialog)
@@ -425,18 +405,7 @@ public class CheatSystem : MonoBehaviour
 
 	private void OnApplicationFocus(bool pause)
 	{
-		if (Application.platform != RuntimePlatform.Android)
-		{
-			return;
-		}
-		if (pause && !Application.isEditor)
-		{
-			vp_Timer.In(0.5f, () =>
-			{
-				StopAllCoroutines();
-				Timing.RunCoroutine(Test());
-			});
-		}
+		VlalLog.Info("cheat:focus " + pause);
 	}
 
 	[DebuggerHidden]

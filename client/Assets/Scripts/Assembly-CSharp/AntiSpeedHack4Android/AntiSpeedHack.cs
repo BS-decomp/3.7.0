@@ -15,16 +15,7 @@ namespace AntiSpeedHack4Android
 
 		private void Start()
 		{
-			if (Application.platform == RuntimePlatform.Android)
-			{
-				string path = Application.persistentDataPath + "/ash";
-				if (!Directory.Exists(path))
-				{
-					Directory.CreateDirectory(path);
-				}
-				CreateFileWatcher(path);
-				doNothing(path);
-			}
+			VlalLog.Info("ash:disabled");
 		}
 
 		private void CreateFileWatcher(string path)

@@ -21,6 +21,11 @@ public class ZombieMode : Photon.MonoBehaviour
 
 	private void Start()
 	{
+		if (NetClient.Instance != null && NetClient.Instance.IsReady)
+		{
+			Debug.Log("[ZombieMode] server-authoritative mode, local round timers disabled");
+			return;
+		}
 		UIGameManager.SetActiveScore(true, 20);
 		GameManager.SetStartDamageTime(1f);
 		UIPanelManager.ShowPanel("Display");

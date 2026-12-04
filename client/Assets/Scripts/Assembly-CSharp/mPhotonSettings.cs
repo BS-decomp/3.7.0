@@ -1,3 +1,5 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 using ExitGames.Client.Photon;
 using UnityEngine;
@@ -16,9 +18,44 @@ public class mPhotonSettings : MonoBehaviour
 
 	private bool newRegion;
 
+	private bool wantServerPanel;
+
+	private bool namePromptOpen;
+
+	private bool namePromptPending;
+
+	private bool nameFiltering;
+
 	private void Awake()
 	{
+		instance = this;
 		PhotonNetwork.AddSendMonoMessageTargets(base.gameObject);
+		NetClient client = NetClient.Ensure();
+		client.Ready += OnNetReady;
+		client.Disconnected += OnNetDisconnected;
+		client.Joined += OnNetJoined;
+		client.Denied += OnNetDenied;
+		client.NameRequired += ShowNamePrompt;
+		client.NameAccepted += OnNameAccepted;
+		client.NameDenied += OnNameDenied;
+	}
+
+	private void OnDestroy()
+	{
+		if (NetClient.Instance != null)
+		{
+			NetClient.Instance.Ready -= OnNetReady;
+			NetClient.Instance.Disconnected -= OnNetDisconnected;
+			NetClient.Instance.Joined -= OnNetJoined;
+			NetClient.Instance.Denied -= OnNetDenied;
+			NetClient.Instance.NameRequired -= ShowNamePrompt;
+			NetClient.Instance.NameAccepted -= OnNameAccepted;
+			NetClient.Instance.NameDenied -= OnNameDenied;
+		}
+		if (instance == this)
+		{
+			instance = null;
+		}
 	}
 
 	private void Start()
@@ -26,49 +63,40 @@ public class mPhotonSettings : MonoBehaviour
 		instance = this;
 		PhotonNetwork.automaticallySyncScene = true;
 		PhotonNetwork.offlineMode = false;
+		NetClient.Ensure().AutoConnect();
 	}
 
 	public void OnConnectToPhoton(int sr)
 	{
-		if (instance.SelectRegion != sr)
-		{
-			if (PhotonNetwork.connected)
-			{
-				PhotonNetwork.Disconnect();
-			}
-			instance.SelectRegion = sr;
-			mPopUp.ShowText(Localization.Get("Connecting") + "...");
-			string bundleVersion = VersionManager.bundleVersion;
-			string appID = AesEncryptor.DecryptString(GameSettings.instance.PhotonID);
-			PhotonNetwork.ConnectToMaster(Regions[SelectRegion], 5055, appID, bundleVersion);
-		}
-		else
-		{
-			mPanelManager.ShowPanel("Server", true);
-		}
+		SelectRegion = sr;
+		OpenServerPanel();
 	}
 
 	public void OnConnectToPhotonBestRegion()
+	{
+		OpenServerPanel();
+	}
+
+	private void OpenServerPanel()
 	{
 		if (!AccountManager.isConnect)
 		{
 			UIToast.Show(Localization.Get("Connection account"));
 			return;
 		}
-		if (PhotonNetwork.connected && !newRegion)
+
+		NetClient client = NetClient.Ensure();
+		if (client.IsReady)
 		{
+			mPopUp.HideAll("Server");
 			mPanelManager.ShowPanel("Server", true);
+			client.RequestRooms();
 			return;
 		}
-		if (PhotonNetwork.connected)
-		{
-			PhotonNetwork.Disconnect();
-		}
+
+		wantServerPanel = true;
 		mPopUp.ShowText(Localization.Get("Connecting") + "...");
-		string bundleVersion = VersionManager.bundleVersion;
-		string appID = AesEncryptor.DecryptString(GameSettings.instance.PhotonID);
-		PhotonNetwork.ConnectToBestCloudServer(bundleVersion, appID);
-		newRegion = false;
+		client.ConnectNow();
 	}
 
 	public void OnSelectBestRegion(string region)
@@ -79,6 +107,233 @@ public class mPhotonSettings : MonoBehaviour
 			newRegion = true;
 			mVersionManager.UpdateRegion();
 		}
+	}
+
+	private void OnNetReady()
+	{
+		Debug.Log("[Net] ready, account=" + NetClient.Instance.AccountId + " name=\"" + NetClient.Instance.AccountName + "\"");
+		VlalLog.Info("ready account=" + NetClient.Instance.AccountId + " name=\"" + NetClient.Instance.AccountName + "\"");
+		VlalLog.Info("ready:begin");
+		if (!string.IsNullOrEmpty(NetClient.Instance.AccountName))
+		{
+			VlalLog.Info("ready:apply-call");
+			ApplyAccountName(NetClient.Instance.AccountName);
+			VlalLog.Info("ready:apply-done");
+		}
+		if (wantServerPanel)
+		{
+			VlalLog.Info("ready:panel");
+			wantServerPanel = false;
+			mPopUp.HideAll("Server");
+			mPanelManager.ShowPanel("Server", true);
+			NetClient.Instance.RequestRooms();
+		}
+		VlalLog.Info("ready:end");
+	}
+
+	private void OnNetDisconnected()
+	{
+		wantServerPanel = false;
+		mPopUp.HideAll("Menu");
+		UIToast.Show("Соединение с сервером потеряно");
+	}
+
+	private void OnNetDenied(string reason)
+	{
+		wantServerPanel = false;
+		mPopUp.HideAll("Server");
+		UIToast.Show(Localization.Get("Error") + ": " + reason);
+	}
+
+	private void OnNetJoined()
+	{
+		NetClient client = NetClient.Instance;
+		SelectMap = client.RoomMap;
+		Debug.Log("[Net] loading map " + SelectMap + " room=" + client.RoomId);
+		mPopUp.ShowText(Localization.Get("Loading") + "...");
+		PhotonNetwork.offlineMode = true;
+		PhotonNetwork.CreateRoom(SelectMap);
+		Room room = PhotonNetwork.room;
+		if (room != null)
+		{
+			room.maxPlayers = Mathf.Clamp(client.RoomMaxPlayers, 2, 255);
+			ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+			props["mode"] = (int)client.RoomMode;
+			props["roundstate"] = (int)client.RoomState;
+			props["curScn"] = SelectMap;
+			props["maxplayers"] = client.RoomMaxPlayers;
+			room.SetCustomProperties(props);
+			Debug.Log("[Net] fake room mode=" + client.RoomMode + " state=" + client.RoomState + " max=" + client.RoomMaxPlayers);
+		}
+	}
+
+	private void ShowNamePrompt()
+	{
+		if (namePromptOpen || namePromptPending)
+		{
+			return;
+		}
+		namePromptPending = true;
+		VlalLog.Info("prompt:queue loading=" + Application.isLoadingLevel);
+		try
+		{
+			StartCoroutine(ShowNamePromptRoutine());
+		}
+		catch (Exception e)
+		{
+			namePromptPending = false;
+			VlalLog.Info("prompt:start-error " + e);
+		}
+	}
+
+	private IEnumerator ShowNamePromptRoutine()
+	{
+		while (Application.isLoadingLevel)
+		{
+			yield return null;
+		}
+		yield return null;
+		yield return null;
+		float until = Time.unscaledTime + 1.5f;
+		while (Time.unscaledTime < until)
+		{
+			yield return null;
+		}
+		float popupUntil = Time.unscaledTime + 5f;
+		while (!mPopUp.IsReady && Time.unscaledTime < popupUntil)
+		{
+			yield return null;
+		}
+		namePromptPending = false;
+		if (namePromptOpen)
+		{
+			yield break;
+		}
+		if (NetClient.Instance == null || !string.IsNullOrEmpty(NetClient.Instance.AccountName))
+		{
+			VlalLog.Info("prompt:skip");
+			yield break;
+		}
+		if (!mPopUp.IsReady)
+		{
+			VlalLog.Info("prompt:no-popup");
+			yield break;
+		}
+		VlalLog.Info("prompt:open");
+		try
+		{
+			mPopUp.ShowInput(string.Empty, "Ваш ник", NetProtocol.NameMax, UIInput.KeyboardType.Default, OnNameSubmit, OnNameChange, Localization.Get("Back"), null, "Ok", OnNameSave);
+			namePromptOpen = true;
+			VlalLog.Info("prompt:shown");
+		}
+		catch (Exception e)
+		{
+			VlalLog.Info("prompt:error " + e);
+		}
+	}
+
+	private void OnNameSubmit()
+	{
+		if (nameFiltering)
+		{
+			return;
+		}
+		nameFiltering = true;
+		try
+		{
+			string filtered = NetProtocol.FilterName(mPopUp.GetInputText());
+			if (filtered != mPopUp.GetInputText())
+			{
+				mPopUp.SetInputText(filtered);
+			}
+		}
+		finally
+		{
+			nameFiltering = false;
+		}
+	}
+
+	private void OnNameChange()
+	{
+		if (nameFiltering)
+		{
+			return;
+		}
+		nameFiltering = true;
+		try
+		{
+			string filtered = NetProtocol.FilterName(mPopUp.GetInputText());
+			if (filtered != mPopUp.GetInputText())
+			{
+				mPopUp.SetInputText(filtered);
+			}
+		}
+		finally
+		{
+			nameFiltering = false;
+		}
+	}
+
+	private void OnApplicationPause(bool pause)
+	{
+		VlalLog.Info("app:pause " + pause);
+	}
+
+	private void OnApplicationFocus(bool focus)
+	{
+		VlalLog.Info("app:focus " + focus);
+	}
+
+	private void OnApplicationQuit()
+	{
+		VlalLog.Info("app:quit");
+	}
+
+	private void OnNameSave()
+	{
+		string name = NetProtocol.FilterName(mPopUp.GetInputText());
+		string error = NetProtocol.ValidateName(name);
+		VlalLog.Info("name:save \"" + name + "\" error=" + (error ?? "none"));
+		if (error != null)
+		{
+			UIToast.Show(error);
+			return;
+		}
+		NetClient.Instance.SetName(name);
+		mPopUp.ShowText(Localization.Get("Please wait") + "...");
+	}
+
+	private void OnNameAccepted(string name)
+	{
+		VlalLog.Info("name:ok \"" + name + "\"");
+		namePromptOpen = false;
+		ApplyAccountName(name);
+		mPopUp.HideAll("Menu");
+		UIToast.Show("Добро пожаловать, " + name);
+		NetClient.Instance.RequestRooms();
+	}
+
+	private void OnNameDenied(string reason)
+	{
+		VlalLog.Info("name:deny \"" + reason + "\"");
+		namePromptOpen = false;
+		UIToast.Show("Ник: " + reason);
+		ShowNamePrompt();
+	}
+
+	private static void ApplyAccountName(string name)
+	{
+		VlalLog.Info("name:apply connect=" + (bool)AccountManager.isConnect);
+		if (!AccountManager.isConnect)
+		{
+			return;
+		}
+		AccountManager.AccountName = name;
+		VlalLog.Info("name:apply-set");
+		AccountManager.SaveLocal();
+		VlalLog.Info("name:apply-saved");
+		EventManager.Dispatch("AccountUpdate");
+		VlalLog.Info("name:apply-done");
 	}
 
 	private void OnConnectedToPhoton()
@@ -118,112 +373,71 @@ public class mPhotonSettings : MonoBehaviour
 			UIToast.Show(Localization.Get("Connection account"));
 			return;
 		}
-		mPopUp.ShowText(Localization.Get("Creating Server") + "...");
-		PhotonNetwork.playerName = AccountManager.AccountName;
-		PhotonNetwork.player.SetPlayerID(AccountManager.PlayerID);
-		PhotonNetwork.player.ClearProperties();
+		if (NetClient.Instance == null || !NetClient.Instance.IsReady)
+		{
+			UIToast.Show(Localization.Get("Connecting") + "...");
+			return;
+		}
+		if (string.IsNullOrEmpty(NetClient.Instance.AccountName))
+		{
+			UIToast.Show("Сначала выберите ник");
+			return;
+		}
+
 		GameMode gameMode = mCreateServer.GetGameMode();
+		if (gameMode != GameMode.TeamDeathmatch && gameMode != GameMode.ZombieSurvival)
+		{
+			UIToast.Show("Этот режим пока недоступен");
+			return;
+		}
+
+		mPopUp.ShowText(Localization.Get("Creating Server") + "...");
 		string serverName = mCreateServer.GetServerName();
-		int maxPlayers = mCreateServer.GetMaxPlayers();
-		maxPlayers = Mathf.Clamp(maxPlayers, 4, 12);
+		int maxPlayers = Mathf.Clamp(mCreateServer.GetMaxPlayers(), 4, 12);
 		string password = mCreateServer.GetPassword();
 		instance.SelectMap = mCreateServer.GetMap();
-		Hashtable hashtable = PhotonNetwork.room.CreateRoomHashtable(password, gameMode);
-		if (gameMode == GameMode.Only)
-		{
-			hashtable["onlyWeapon"] = mCreateServer.GetWeapon();
-		}
-		RoomOptions roomOptions = new RoomOptions();
-		roomOptions.maxPlayers = (byte)maxPlayers;
-		roomOptions.isOpen = true;
-		roomOptions.isVisible = true;
-		roomOptions.customRoomProperties = hashtable;
-		if (gameMode == GameMode.Only)
-		{
-			roomOptions.customRoomPropertiesForLobby = new string[4] { "curScn", "password", "mode", "onlyWeapon" };
-		}
-		else
-		{
-			roomOptions.customRoomPropertiesForLobby = new string[3] { "curScn", "password", "mode" };
-		}
-		PhotonNetwork.CreateRoom(serverName, roomOptions, null);
+
+		NetClient.Instance.CreateRoom(serverName, password, (byte)gameMode, instance.SelectMap, (byte)maxPlayers);
 	}
 
 	public static void OnJoinChat(string chatName)
 	{
 		ConnectChat = true;
 		mPopUp.ShowText(Localization.Get("Please wait") + "...");
-		RoomOptions roomOptions = new RoomOptions();
-		roomOptions.maxPlayers = 0;
-		roomOptions.isOpen = true;
-		roomOptions.isVisible = false;
-		PhotonNetwork.JoinOrCreateRoom(chatName, roomOptions, null);
 	}
 
 	public static void OnQuickPlay(string mode, string map, int maxPlayers)
 	{
 		ConnectChat = false;
-		RoomInfo[] roomList = PhotonNetwork.GetRoomList();
+		RoomInfo[] roomList = NetClient.Instance != null ? NetClient.Instance.Rooms : new RoomInfo[0];
 		List<RoomInfo> list = new List<RoomInfo>();
 		for (int i = 0; i < roomList.Length; i++)
 		{
-			if (mode == "Any")
+			if (roomList[i].playerCount >= roomList[i].maxPlayers)
 			{
-				if (maxPlayers == 0)
-				{
-					if (roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-					{
-						list.Add(roomList[i]);
-					}
-				}
-				else if (roomList[i].maxPlayers == maxPlayers && roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-				{
-					list.Add(roomList[i]);
-				}
+				continue;
 			}
-			else
+			if (roomList[i].GetPassword() != string.Empty)
 			{
-				if (!(roomList[i].GetGameMode().ToString() == mode))
-				{
-					continue;
-				}
-				if (map == Localization.Get("Any"))
-				{
-					if (maxPlayers == 0)
-					{
-						if (roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-						{
-							list.Add(roomList[i]);
-						}
-					}
-					else if (roomList[i].maxPlayers == maxPlayers && roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-					{
-						list.Add(roomList[i]);
-					}
-				}
-				else
-				{
-					if (!(roomList[i].GetSceneName() == map))
-					{
-						continue;
-					}
-					if (maxPlayers == 0)
-					{
-						if (roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-						{
-							list.Add(roomList[i]);
-						}
-					}
-					else if (roomList[i].maxPlayers == maxPlayers && roomList[i].playerCount != roomList[i].maxPlayers && roomList[i].GetPassword() == string.Empty)
-					{
-						list.Add(roomList[i]);
-					}
-				}
+				continue;
 			}
+			if (mode != "Any" && roomList[i].GetGameMode().ToString() != mode)
+			{
+				continue;
+			}
+			if (map != Localization.Get("Any") && roomList[i].GetSceneName() != map)
+			{
+				continue;
+			}
+			if (maxPlayers != 0 && roomList[i].maxPlayers != maxPlayers)
+			{
+				continue;
+			}
+			list.Add(roomList[i]);
 		}
 		if (list.Count != 0)
 		{
-			RoomInfo room = list[Random.Range(0, list.Count)];
+			RoomInfo room = list[UnityEngine.Random.Range(0, list.Count)];
 			OnJoinServer(room);
 			return;
 		}
@@ -269,18 +483,38 @@ public class mPhotonSettings : MonoBehaviour
 
 	public static void OnJoinServer(RoomInfo room)
 	{
+		OnJoinServer(room, string.Empty);
+	}
+
+	public static void OnJoinServer(RoomInfo room, string password)
+	{
 		ConnectChat = false;
 		if (!AccountManager.isConnect)
 		{
 			UIToast.Show(Localization.Get("Connection account"));
 			return;
 		}
+		if (NetClient.Instance == null || !NetClient.Instance.IsReady)
+		{
+			UIToast.Show(Localization.Get("Connecting") + "...");
+			return;
+		}
+		if (string.IsNullOrEmpty(NetClient.Instance.AccountName))
+		{
+			UIToast.Show("Сначала выберите ник");
+			return;
+		}
+
+		object idValue;
+		if (!room.customProperties.TryGetValue("roomId", out idValue))
+		{
+			UIToast.Show(Localization.Get("Error"));
+			return;
+		}
+
 		mPopUp.ShowText(Localization.Get("Connecting") + "...");
-		PhotonNetwork.playerName = AccountManager.AccountName;
-		PhotonNetwork.player.SetPlayerID(AccountManager.PlayerID);
-		PhotonNetwork.player.ClearProperties();
 		instance.SelectMap = room.GetSceneName();
-		PhotonNetwork.JoinRoom(room.name);
+		NetClient.Instance.JoinRoom((int)idValue, password);
 	}
 
 	private void OnJoinedRoom()
@@ -289,6 +523,10 @@ public class mPhotonSettings : MonoBehaviour
 		{
 			mPopUp.ShowText(Localization.Get("Loading") + "...");
 			LevelManager.LoadLevel(SelectMap);
+			if (NetClient.Instance != null)
+			{
+				NetClient.Instance.SpawnLocalPlayer();
+			}
 		}
 		else if (ConnectChat)
 		{

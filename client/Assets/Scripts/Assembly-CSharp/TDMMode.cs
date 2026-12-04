@@ -20,6 +20,14 @@ public class TDMMode : Photon.MonoBehaviour
 
 	private void Start()
 	{
+		if (NetClient.Instance != null && NetClient.Instance.IsReady)
+		{
+			Debug.Log("[TDMMode] server-authoritative mode, local round logic disabled");
+			UIGameManager.SetActiveScore(true, MaxScore);
+			UISelectTeam.OnStart();
+			GameManager.MaxScore = MaxScore;
+			return;
+		}
 		GameManager.UpdateRoundState(RoundState.PlayRound);
 		CameraManager.ActiveStaticCamera();
 		UIGameManager.SetActiveScore(true, MaxScore);
