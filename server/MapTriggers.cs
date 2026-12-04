@@ -63,7 +63,16 @@ public static class MapTriggers
         int loadedMaps = 0, teleports = 0, climbs = 0;
         foreach (JsonProperty prop in mapsElement.EnumerateObject())
         {
-            if (!maps.TryGetValue(prop.Name, out MapData? map)) continue;
+            List<MapData> targets = new();
+            HashSet<MapData> seen = new();
+            foreach (MapData candidate in maps.Values)
+            {
+                if (!seen.Add(candidate)) continue;
+                if (candidate.Name.Equals(prop.Name, StringComparison.OrdinalIgnoreCase) ||
+                    (candidate.Category + "/" + candidate.Name).Equals(prop.Name, StringComparison.OrdinalIgnoreCase))
+                    targets.Add(candidate);
+            }
+            if (targets.Count == 0) continue;
 
             List<TeleportTrigger> tp = new();
             List<ClimbVolume> cl = new();
@@ -97,8 +106,11 @@ public static class MapTriggers
                 }
             }
 
-            map.Teleports = tp.ToArray();
-            map.Climbs = cl.ToArray();
+            foreach (MapData map in targets)
+            {
+                map.Teleports = tp.ToArray();
+                map.Climbs = cl.ToArray();
+            }
             teleports += tp.Count;
             climbs += cl.Count;
             loadedMaps++;

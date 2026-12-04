@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text;
+using System.Text.Json;
 
 namespace VlalStrike.Server;
 
@@ -19,11 +20,36 @@ public struct Tri
     public Vector3 Min, Max;
 }
 
+public struct BlockDef
+{
+    public int Id;
+    public int Button;
+    public int Hp;
+    public string Name;
+    public Vector3 Min;
+    public Vector3 Max;
+
+    public TriggerBox Box => new() { Min = Min, Max = Max };
+}
+
+public struct ButtonDef
+{
+    public int Button;
+    public byte Team;
+    public string Name;
+    public Vector3 Min;
+    public Vector3 Max;
+
+    public TriggerBox Box => new() { Min = Min, Max = Max };
+}
+
 public sealed class MapData
 {
     public string Name = "";
     public string Category = "";
     public string FilePath = "";
+    public string Variant = "default";
+    public string Key = "";
     public Vector3 Min;
     public Vector3 Max;
     public SpawnPoint[] Spawns = Array.Empty<SpawnPoint>();
@@ -35,7 +61,11 @@ public sealed class MapData
     public Tri[] Triggers = Array.Empty<Tri>();
     public TeleportTrigger[] Teleports = Array.Empty<TeleportTrigger>();
     public ClimbVolume[] Climbs = Array.Empty<ClimbVolume>();
+    public BlockDef[] Blocks = Array.Empty<BlockDef>();
+    public ButtonDef[] Buttons = Array.Empty<ButtonDef>();
     public Bvh Bvh = null!;
+
+    public bool IsZombie => Variant == "zombie";
 
     public static MapData Load(string path)
     {
@@ -44,14 +74,15 @@ public sealed class MapData
         if (magic != "VLMAP001")
             throw new InvalidDataException("bad map magic in " + path);
         uint version = br.ReadUInt32();
-        if (version != 1)
+        if (version != 1 && version != 2)
             throw new InvalidDataException("unsupported map version " + version);
 
         MapData map = new()
         {
             Name = br.ReadString(),
             Category = br.ReadString(),
-            FilePath = path
+            FilePath = path,
+            Variant = version >= 2 ? br.ReadString() : "default"
         };
         map.Min = ReadVec3(br);
         map.Max = ReadVec3(br);
@@ -212,9 +243,21 @@ public static class MapStore
             try
             {
                 MapData map = MapData.Load(path);
-                string key = map.Category.Length > 0 ? map.Category + "/" + map.Name : map.Name;
-                maps[key] = map;
-                maps[map.Name] = map;
+                bool zombie = path.EndsWith(".zombie.vlmap", StringComparison.OrdinalIgnoreCase);
+                map.Variant = zombie ? "zombie" : "default";
+                map.Key = Key(map.Category, map.Name, zombie);
+                LoadProps(map, path);
+                maps[map.Key] = map;
+                if (!zombie)
+                {
+                    maps[map.Name] = map;
+                    if (map.Category.Length > 0) maps[map.Category + "/" + map.Name] = map;
+                }
+                else
+                {
+                    maps[map.Name + "#zombie"] = map;
+                    if (map.Category.Length > 0) maps[map.Category + "/" + map.Name + "#zombie"] = map;
+                }
             }
             catch (Exception ex)
             {
@@ -223,5 +266,102 @@ public static class MapStore
         }
         MapTriggers.Load(root, maps);
         return maps;
+    }
+
+    public static string Key(string category, string name, bool zombie)
+    {
+        string key = category.Length > 0 ? category + "/" + name : name;
+        return zombie ? key + "#zombie" : key;
+    }
+
+    private static void LoadProps(MapData map, string mapPath)
+    {
+        string propsPath = PropsPath(mapPath);
+        if (!File.Exists(propsPath)) return;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(propsPath));
+            List<BlockDef> blocks = new();
+            List<ButtonDef> buttons = new();
+            if (doc.RootElement.TryGetProperty("blocks", out JsonElement bs))
+            {
+                foreach (JsonElement e in bs.EnumerateArray())
+                {
+                    blocks.Add(new BlockDef
+                    {
+                        Id = e.GetProperty("id").GetInt32(),
+                        Button = e.GetProperty("button").GetInt32(),
+                        Hp = e.TryGetProperty("hp", out JsonElement hp) ? hp.GetInt32() : 50,
+                        Name = e.TryGetProperty("name", out JsonElement n) ? n.GetString() ?? "" : "",
+                        Min = Vec(e.GetProperty("min")),
+                        Max = Vec(e.GetProperty("max"))
+                    });
+                }
+            }
+            if (doc.RootElement.TryGetProperty("buttons", out JsonElement btns))
+            {
+                foreach (JsonElement e in btns.EnumerateArray())
+                {
+                    buttons.Add(new ButtonDef
+                    {
+                        Button = e.GetProperty("button").GetInt32(),
+                        Team = e.TryGetProperty("team", out JsonElement t) ? (byte)t.GetInt32() : (byte)1,
+                        Name = e.TryGetProperty("name", out JsonElement n) ? n.GetString() ?? "" : "",
+                        Min = Vec(e.GetProperty("min")),
+                        Max = Vec(e.GetProperty("max"))
+                    });
+                }
+            }
+            map.Blocks = blocks.ToArray();
+            map.Buttons = buttons.ToArray();
+            Console.WriteLine($"props {map.Key}: {map.Blocks.Length} blocks, {map.Buttons.Length} buttons");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("props load failed " + propsPath + ": " + ex.Message);
+        }
+    }
+
+    private static string PropsPath(string mapPath)
+    {
+        if (mapPath.EndsWith(".zombie.vlmap", StringComparison.OrdinalIgnoreCase))
+            return mapPath[..^".zombie.vlmap".Length] + ".props.json";
+        return Path.ChangeExtension(mapPath, ".props.json");
+    }
+
+    private static Vector3 Vec(JsonElement e)
+    {
+        return new Vector3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle());
+    }
+}
+
+public static class MapLookup
+{
+    public static MapData? Find(Dictionary<string, MapData> maps, string key, string category, bool zombie)
+    {
+        string suffix = zombie ? "#zombie" : "";
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            string wanted = key.EndsWith("#zombie", StringComparison.OrdinalIgnoreCase) ? key : key + suffix;
+            if (maps.TryGetValue(wanted, out MapData? direct)) return direct;
+            if (!string.IsNullOrWhiteSpace(category) && maps.TryGetValue(category + "/" + wanted, out MapData? nested)) return nested;
+
+            foreach (KeyValuePair<string, MapData> kv in maps)
+            {
+                MapData map = kv.Value;
+                if (map.IsZombie != zombie) continue;
+                if (map.Name.Equals(key, StringComparison.OrdinalIgnoreCase)) return map;
+                if (!string.IsNullOrWhiteSpace(category) &&
+                    map.Name.Equals(key, StringComparison.OrdinalIgnoreCase) &&
+                    map.Category.Equals(category, StringComparison.OrdinalIgnoreCase)) return map;
+            }
+        }
+        return null;
+    }
+
+    public static MapData? FindAny(Dictionary<string, MapData> maps, string key, bool zombie)
+    {
+        return Find(maps, key, "", zombie);
     }
 }

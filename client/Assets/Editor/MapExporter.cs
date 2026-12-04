@@ -10,11 +10,19 @@ using UnityEngine.SceneManagement;
 
 // Exports every map scene into a compact binary the .NET server can load:
 // world-space collision triangles, spawn areas, bounds. No Unity needed on the server.
+//
+// A map has two variants:
+//   <Name>.vlmap        - default geometry (TDM and every non-zombie mode)
+//   <Name>.zombie.vlmap - default geometry + objects that ModeObject enables for
+//                         GameMode.ZombieSurvival (parkour blocks, extra cover).
+// ZombieBlock / ZombieButton are not baked into either variant: they are dynamic
+// props written to <Name>.props.json and simulated by the server.
 public static class MapExporter
 {
     private const string MapsRoot = "Assets/Levels/Maps";
     private const string Magic = "VLMAP001";
-    private const uint Version = 1;
+    private const uint Version = 2;
+    private const int ZombieMode = 7;
 
     [MenuItem("BlockStrike/Export All Maps")]
     public static void ExportAll()
@@ -43,24 +51,38 @@ public static class MapExporter
         {
             try
             {
-                ExportResult result = ExportScene(path);
-                if (result == null)
+                string rel = path.Substring(MapsRoot.Length + 1);
+                string noExt = Path.ChangeExtension(rel, null);
+
+                ExportResult def = ExportScene(path, 0);
+                if (def == null)
                 {
                     failed++;
                     continue;
                 }
 
-                string rel = path.Substring(MapsRoot.Length + 1);
-                rel = Path.ChangeExtension(rel, ".vlmap");
-                string dst = Path.Combine(outRoot, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(dst));
-                File.WriteAllBytes(dst, result.Data);
+                string defRel = noExt + ".vlmap";
+                string defDst = Path.Combine(outRoot, defRel);
+                Directory.CreateDirectory(Path.GetDirectoryName(defDst));
+                File.WriteAllBytes(defDst, def.Data);
+                WriteProps(outRoot, noExt, def.PropsJson);
 
-                if (!first) manifest.Append(",\n");
-                first = false;
-                manifest.Append("    ").Append(result.Json);
+                ExportResult zomb = ExportScene(path, ZombieMode);
+                if (zomb != null)
+                {
+                    string zombRel = noExt + ".zombie.vlmap";
+                    string zombDst = Path.Combine(outRoot, zombRel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(zombDst));
+                    File.WriteAllBytes(zombDst, zomb.Data);
+                    AppendManifest(manifest, ref first, zomb, zombRel);
+                    ok++;
+                    Debug.Log("MAPEXPORT ok " + zombRel + " tris=" + zomb.Triangles + " spawns=" + zomb.Spawns);
+                }
+
+                AppendManifest(manifest, ref first, def, defRel);
                 ok++;
-                Debug.Log("MAPEXPORT ok " + rel + " tris=" + result.Triangles + " spawns=" + result.Spawns);
+                Debug.Log("MAPEXPORT ok " + defRel + " tris=" + def.Triangles + " spawns=" + def.Spawns +
+                          " zombieProps=" + def.BlockCount + "/" + def.ButtonCount);
             }
             catch (Exception ex)
             {
@@ -72,6 +94,21 @@ public static class MapExporter
         manifest.Append("\n  ]\n}\n");
         File.WriteAllText(Path.Combine(outRoot, "manifest.json"), manifest.ToString());
         Debug.Log("MAPEXPORT done ok=" + ok + " failed=" + failed + " out=" + outRoot);
+    }
+
+    private static void AppendManifest(StringBuilder manifest, ref bool first, ExportResult result, string rel)
+    {
+        if (!first) manifest.Append(",\n");
+        first = false;
+        manifest.Append("    ").Append(result.Json);
+    }
+
+    private static void WriteProps(string outRoot, string noExt, string props)
+    {
+        if (string.IsNullOrEmpty(props)) return;
+        string path = Path.Combine(outRoot, noExt + ".props.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        File.WriteAllText(path, props);
     }
 
     [MenuItem("BlockStrike/Debug Office Map")]
@@ -106,13 +143,47 @@ public static class MapExporter
     {
         public byte[] Data;
         public string Json;
+        public string PropsJson;
         public int Triangles;
         public int Spawns;
+        public int BlockCount;
+        public int ButtonCount;
     }
 
-    private static ExportResult ExportScene(string path)
+    private static ExportResult ExportScene(string path, int variant)
     {
         Scene scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Single);
+
+        HashSet<GameObject> allModeTargets = new HashSet<GameObject>();
+        HashSet<GameObject> activeModeTargets = new HashSet<GameObject>();
+        foreach (ModeObject modeObject in Resources.FindObjectsOfTypeAll<ModeObject>())
+        {
+            if (modeObject == null || modeObject.gameObject.scene != scene || modeObject.Targets == null) continue;
+            foreach (GameObject target in modeObject.Targets)
+            {
+                if (target == null) continue;
+                allModeTargets.Add(target);
+                if ((int)modeObject.Mode == variant) activeModeTargets.Add(target);
+            }
+        }
+
+        HashSet<GameObject> dynamicRoots = new HashSet<GameObject>();
+        List<ZombieBlock> blocks = new List<ZombieBlock>();
+        foreach (ZombieBlock block in Resources.FindObjectsOfTypeAll<ZombieBlock>())
+        {
+            if (block == null || block.gameObject.scene != scene) continue;
+            blocks.Add(block);
+            dynamicRoots.Add(block.gameObject);
+            if (block.ActiveBlock != null) dynamicRoots.Add(block.ActiveBlock);
+        }
+
+        List<ZombieButton> buttons = new List<ZombieButton>();
+        foreach (ZombieButton button in Resources.FindObjectsOfTypeAll<ZombieButton>())
+        {
+            if (button == null || button.gameObject.scene != scene) continue;
+            buttons.Add(button);
+            dynamicRoots.Add(button.gameObject);
+        }
 
         GameManager gm = null;
         foreach (GameManager g in Resources.FindObjectsOfTypeAll<GameManager>())
@@ -123,7 +194,9 @@ public static class MapExporter
         List<DrawElements> spawns = new List<DrawElements>();
         foreach (DrawElements d in Resources.FindObjectsOfTypeAll<DrawElements>())
         {
-            if (d != null && d.gameObject.scene == scene) spawns.Add(d);
+            if (d == null || d.gameObject.scene != scene) continue;
+            if (IsExcluded(d.gameObject, allModeTargets, activeModeTargets, dynamicRoots)) continue;
+            spawns.Add(d);
         }
         spawns.Sort((a, b) => string.CompareOrdinal(PathOf(a.transform), PathOf(b.transform)));
 
@@ -155,9 +228,10 @@ public static class MapExporter
         foreach (Collider c in Resources.FindObjectsOfTypeAll<Collider>())
         {
             if (c == null || c.gameObject.scene != scene) continue;
-            // Map geometry is often left disabled in the scene and enabled on load.
-            // Export every collider so the server sees the complete map.
+            if (IsExcluded(c.gameObject, allModeTargets, activeModeTargets, dynamicRoots)) continue;
 
+            // Map geometry is often left disabled in the scene and enabled on load.
+            // Export every remaining collider so the server sees the complete map.
             List<Vector3> target = c.isTrigger ? triggers : solid;
             int before = target.Count;
 
@@ -217,6 +291,7 @@ public static class MapExporter
         string category = Path.GetDirectoryName(noExt);
         if (category == null) category = string.Empty;
         category = category.Replace('\\', '/');
+        string variantName = variant == ZombieMode ? "zombie" : "default";
 
         byte[] data;
         using (MemoryStream ms = new MemoryStream())
@@ -226,6 +301,7 @@ public static class MapExporter
             w.Write(Version);
             w.Write(name);
             w.Write(category);
+            w.Write(variantName);
             WriteVec3(w, min);
             WriteVec3(w, max);
 
@@ -259,21 +335,107 @@ public static class MapExporter
         }
 
         string json = string.Format(CultureInfo.InvariantCulture,
-            "{{\"name\":\"{0}\",\"category\":\"{1}\",\"file\":\"{2}\",\"spawns\":{3},\"triangles\":{4},\"triggers\":{5},\"bounds\":[{6},{7},{8},{9},{10},{11}],\"hasGameManager\":{12}}}",
-            Escape(name), Escape(category), Escape(Path.ChangeExtension(rel, ".vlmap")), spawns.Count,
+            "{{\"name\":\"{0}\",\"category\":\"{1}\",\"variant\":\"{2}\",\"file\":\"{3}\",\"spawns\":{4},\"triangles\":{5},\"triggers\":{6},\"bounds\":[{7},{8},{9},{10},{11},{12}],\"hasGameManager\":{13}}}",
+            Escape(name), Escape(category), variantName, Escape(Path.ChangeExtension(noExt + (variant == ZombieMode ? ".zombie" : ""), ".vlmap")), spawns.Count,
             solid.Count / 3, triggers.Count / 3,
             min.x, min.y, min.z, max.x, max.y, max.z, gm != null ? "true" : "false");
 
-        Debug.Log("MAPEXPORT " + name + " colliders skipped=" + skipped + " spawns=" + spawns.Count +
-                  " random=" + randomIndices.Count + " tris=" + (solid.Count / 3) + " triggers=" + (triggers.Count / 3));
+        Debug.Log("MAPEXPORT " + name + " " + variantName + " colliders skipped=" + skipped + " spawns=" + spawns.Count +
+                  " random=" + randomIndices.Count + " tris=" + (solid.Count / 3) + " triggers=" + (triggers.Count / 3) +
+                  " modeTargets=" + activeModeTargets.Count + "/" + allModeTargets.Count);
 
         return new ExportResult
         {
             Data = data,
             Json = json,
+            PropsJson = variant == ZombieMode ? null : BuildProps(name, category, blocks, buttons),
             Triangles = solid.Count / 3,
-            Spawns = spawns.Count
+            Spawns = spawns.Count,
+            BlockCount = blocks.Count,
+            ButtonCount = buttons.Count
         };
+    }
+
+    private static bool IsExcluded(GameObject go, HashSet<GameObject> allModeTargets, HashSet<GameObject> activeModeTargets, HashSet<GameObject> dynamicRoots)
+    {
+        if (IsUnder(go, dynamicRoots)) return true;
+        if (IsUnder(go, allModeTargets) && !IsUnder(go, activeModeTargets)) return true;
+        return false;
+    }
+
+    private static bool IsUnder(GameObject go, HashSet<GameObject> roots)
+    {
+        if (roots.Count == 0) return false;
+        Transform t = go.transform;
+        while (t != null)
+        {
+            if (roots.Contains(t.gameObject)) return true;
+            t = t.parent;
+        }
+        return false;
+    }
+
+    private static string BuildProps(string name, string category, List<ZombieBlock> blocks, List<ZombieButton> buttons)
+    {
+        if (blocks.Count == 0 && buttons.Count == 0) return null;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n  \"version\": 1,\n");
+        sb.Append("  \"map\": \"").Append(Escape(name)).Append("\",\n");
+        sb.Append("  \"category\": \"").Append(Escape(category)).Append("\",\n");
+
+        sb.Append("  \"blocks\": [");
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            ZombieBlock block = blocks[i];
+            if (i > 0) sb.Append(',');
+            Bounds b = WorldBounds(block.gameObject);
+            sb.Append("\n    {\"id\":").Append(block.ID)
+              .Append(",\"button\":").Append(block.Button)
+              .Append(",\"hp\":").Append((int)block.CountAttack)
+              .Append(",\"name\":\"").Append(Escape(block.gameObject.name)).Append('"')
+              .Append(",\"min\":[").Append(F(b.min)).Append("],\"max\":[").Append(F(b.max)).Append("]}");
+        }
+        sb.Append(blocks.Count > 0 ? "\n  ],\n" : "],\n");
+
+        sb.Append("  \"buttons\": [");
+        for (int i = 0; i < buttons.Count; i++)
+        {
+            ZombieButton button = buttons[i];
+            if (i > 0) sb.Append(',');
+            Bounds b = WorldBounds(button.gameObject);
+            sb.Append("\n    {\"button\":").Append(button.Button)
+              .Append(",\"team\":").Append((int)button.PlayerTeam)
+              .Append(",\"name\":\"").Append(Escape(button.gameObject.name)).Append('"')
+              .Append(",\"min\":[").Append(F(b.min)).Append("],\"max\":[").Append(F(b.max)).Append("]}");
+        }
+        sb.Append(buttons.Count > 0 ? "\n  ]\n" : "]\n");
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static Bounds WorldBounds(GameObject go)
+    {
+        bool first = true;
+        Bounds bounds = new Bounds(go.transform.position, Vector3.zero);
+        foreach (Collider c in go.GetComponentsInChildren<Collider>(true))
+        {
+            if (c == null) continue;
+            if (first) { bounds = c.bounds; first = false; }
+            else bounds.Encapsulate(c.bounds);
+        }
+        if (first)
+        {
+            foreach (Renderer r in go.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                if (first) { bounds = r.bounds; first = false; }
+                else bounds.Encapsulate(r.bounds);
+            }
+        }
+        if (bounds.size.sqrMagnitude < 0.01f)
+            bounds = new Bounds(go.transform.position, new Vector3(1f, 1f, 1f));
+        return bounds;
     }
 
     private static string PathOf(Transform t)
@@ -290,6 +452,16 @@ public static class MapExporter
     private static string Escape(string s)
     {
         return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
+    private static string F(float v)
+    {
+        return v.ToString("F3", CultureInfo.InvariantCulture);
+    }
+
+    private static string F(Vector3 v)
+    {
+        return F(v.x) + "," + F(v.y) + "," + F(v.z);
     }
 
     private static void WriteVec3(BinaryWriter w, Vector3 v)
