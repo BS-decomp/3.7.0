@@ -9,6 +9,10 @@ public class mAccount : MonoBehaviour
 			return;
 		}
 		AccountManager.LoginLocal();
+		if (NetClient.Instance != null)
+		{
+			NetClient.Instance.ApplyProfileToAccount();
+		}
 		EventManager.Dispatch("AccountUpdate");
 		WeaponManager.UpdateData();
 	}

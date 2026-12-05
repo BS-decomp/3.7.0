@@ -9,14 +9,16 @@ public sealed class RoomManager
     private readonly Dictionary<string, MapData> _maps;
     private readonly Dictionary<int, Room> _rooms = new();
     private readonly MapRules _rules;
+    private readonly Db _db;
     private readonly int _maxRooms;
     private int _nextId = 1;
 
-    public RoomManager(Dictionary<string, MapData> maps, int maxRooms, MapRules rules)
+    public RoomManager(Dictionary<string, MapData> maps, int maxRooms, MapRules rules, Db db)
     {
         _maps = maps;
         _maxRooms = maxRooms;
         _rules = rules;
+        _db = db;
     }
 
     public int Count => _rooms.Count;
@@ -74,7 +76,7 @@ public sealed class RoomManager
         name = name.Trim();
         if (name.Length > 32) name = name[..32];
 
-        Room room = new(id, name, password ?? "", mode, map, maxPlayers, now);
+        Room room = new(id, name, password ?? "", mode, map, maxPlayers, now, _db, Rotation(mode));
         _rooms[id] = room;
         Console.WriteLine($"room {id} created \"{name}\" mode={mode} map={map.Category}/{map.Name} max={room.MaxPlayers}");
         return room;
@@ -100,6 +102,21 @@ public sealed class RoomManager
                 Console.WriteLine($"room {id} closed (empty)");
             }
         }
+    }
+
+    private IReadOnlyList<MapData> Rotation(GameMode mode)
+    {
+        bool zombie = mode == GameMode.Zombie;
+        List<MapData> list = new();
+        HashSet<MapData> seen = new();
+        foreach (MapData map in _maps.Values)
+        {
+            if (!seen.Add(map)) continue;
+            if (map.IsZombie != zombie) continue;
+            if (!_rules.Allows(mode, map.Name)) continue;
+            list.Add(map);
+        }
+        return list;
     }
 
     private MapData? FindMap(string key, GameMode mode)

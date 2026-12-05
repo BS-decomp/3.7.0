@@ -34,10 +34,20 @@ public sealed class NetClient : MonoBehaviour
 	public string AccountName = "";
 	public long Currency;
 	public long Xp;
+	public int Level = 1;
 	public int Kills;
 	public int Deaths;
+	public int Headshots;
+	public long Gold;
 	public int PingMs;
 	public int ItemsCount;
+
+	public bool HasMatchResult;
+	public int MatchKills;
+	public int MatchDeaths;
+	public int MatchHeadshots;
+	public long MatchMoney;
+	public long MatchXp;
 
 	public RoomInfo[] Rooms = new RoomInfo[0];
 
@@ -487,6 +497,15 @@ public sealed class NetClient : MonoBehaviour
 			case NetProtocol.SJoinDeny:
 				HandleDeny(reader);
 				break;
+			case NetProtocol.SProfile:
+				HandleProfile(reader);
+				break;
+			case NetProtocol.SMatchResult:
+				HandleMatchResult(reader);
+				break;
+			case NetProtocol.SMapChange:
+				HandleMapChange(reader);
+				break;
 			case NetProtocol.SNameOk:
 				HandleNameOk(reader);
 				break;
@@ -522,10 +541,19 @@ public sealed class NetClient : MonoBehaviour
 				{
 					NetPlayers.Instance.ClearRemotes();
 				}
+				if (HasMatchResult)
+				{
+					HasMatchResult = false;
+					PlayerRoundManager.ShowServerResult(MatchKills, MatchDeaths, MatchHeadshots, MatchMoney, MatchXp);
+				}
 				Action leftHandler = Left;
 				if (leftHandler != null)
 				{
 					leftHandler();
+				}
+				if (PhotonNetwork.room != null)
+				{
+					PhotonNetwork.LeaveRoom();
 				}
 				break;
 			case NetProtocol.SPong:
@@ -566,8 +594,11 @@ public sealed class NetClient : MonoBehaviour
 			AccountName = reader.GetString();
 			Currency = reader.GetLong();
 			Xp = reader.GetLong();
+			Level = reader.GetInt();
 			Kills = reader.GetInt();
 			Deaths = reader.GetInt();
+			Headshots = reader.GetInt();
+			Gold = reader.GetLong();
 			ItemsCount = reader.GetUShort();
 			for (int i = 0; i < ItemsCount; i++)
 			{
@@ -577,7 +608,8 @@ public sealed class NetClient : MonoBehaviour
 			CurrentState = State.Ready;
 			StatusText = serverName;
 			_reconnectDelay = 1f;
-			Debug.Log("[Net] hello from " + serverName + " v" + version + " id=" + id + " account=" + AccountId + " name=\"" + AccountName + "\" money=" + Currency);
+			ApplyProfileToAccount();
+			Debug.Log("[Net] hello from " + serverName + " v" + version + " id=" + id + " account=" + AccountId + " name=\"" + AccountName + "\" money=" + Currency + " xp=" + Xp + " level=" + Level + " kd=" + Kills + "/" + Deaths + " hs=" + Headshots + " gold=" + Gold);
 			VlalLog.Info("hello id=" + id + " account=" + AccountId + " name=\"" + AccountName + "\"");
 
 			VlalLog.Info("hello:parsed");
@@ -609,6 +641,93 @@ public sealed class NetClient : MonoBehaviour
 			VlalLog.Info("hello:finally");
 			_nextRooms = Time.unscaledTime + 2.5f;
 		}
+	}
+
+	public void ApplyProfileToAccount()
+	{
+		if (string.IsNullOrEmpty(AccountId)) return;
+		AccountManager.ApplyServerProfile(AccountId, AccountName, Currency, Xp, Level, Kills, Deaths, Headshots, Gold);
+	}
+
+	private void HandleProfile(NetPacketReader reader)
+	{
+		AccountId = reader.GetString();
+		AccountName = reader.GetString();
+		Currency = reader.GetLong();
+		Xp = reader.GetLong();
+		Level = reader.GetInt();
+		Kills = reader.GetInt();
+		Deaths = reader.GetInt();
+		Headshots = reader.GetInt();
+		Gold = reader.GetLong();
+		ItemsCount = reader.GetUShort();
+		for (int i = 0; i < ItemsCount; i++)
+		{
+			reader.GetString();
+		}
+		ApplyProfileToAccount();
+		Debug.Log("[Net] profile money=" + Currency + " xp=" + Xp + " level=" + Level + " kd=" + Kills + "/" + Deaths + " hs=" + Headshots + " gold=" + Gold);
+	}
+
+	private void HandleMatchResult(NetPacketReader reader)
+	{
+		MatchKills = reader.GetInt();
+		MatchDeaths = reader.GetInt();
+		MatchHeadshots = reader.GetInt();
+		MatchMoney = reader.GetLong();
+		MatchXp = reader.GetLong();
+		HasMatchResult = MatchKills > 0 || MatchDeaths > 0 || MatchHeadshots > 0 || MatchMoney > 0 || MatchXp > 0;
+		Debug.Log("[Net] match result kd=" + MatchKills + "/" + MatchDeaths + " hs=" + MatchHeadshots + " money=" + MatchMoney + " xp=" + MatchXp);
+	}
+
+	private void HandleMapChange(NetPacketReader reader)
+	{
+		string map = reader.GetString();
+		string category = reader.GetString();
+		float x = reader.GetFloat();
+		float y = reader.GetFloat();
+		float z = reader.GetFloat();
+		float yaw = reader.GetFloat();
+
+		RoomMap = map;
+		RoomCategory = category;
+		Spawn = new Vector3(x, y, z);
+		SpawnYaw = yaw;
+		_pendingLocalRespawn.Valid = false;
+		_localDead = false;
+		Players.Clear();
+		_playersSignature = "";
+
+		Debug.Log("[Net] map change to " + category + "/" + map + " spawn=" + Spawn);
+		VlalLog.Info("map change " + category + "/" + map + " spawn=" + Spawn);
+		StartCoroutine(MapChangeRoutine(map));
+	}
+
+	private System.Collections.IEnumerator MapChangeRoutine(string map)
+	{
+		try
+		{
+			mPopUp.ShowText(Localization.Get("Loading") + "...");
+		}
+		catch (Exception)
+		{
+		}
+		if (NetPlayers.Instance != null)
+		{
+			NetPlayers.Instance.ClearRemotes();
+		}
+		Room room = PhotonNetwork.room;
+		if (room != null)
+		{
+			room.name = map;
+			ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+			props["curScn"] = map;
+			room.SetCustomProperties(props);
+		}
+		LevelManager.LoadLevel(map);
+		yield return null;
+		yield return null;
+		SpawnLocalPlayer();
 	}
 
 	private void HandleRoomList(NetPacketReader reader)

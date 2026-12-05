@@ -51,7 +51,9 @@ public class PlayerRoundManager
 
 	public static void Show()
 	{
-		if (PhotonNetwork.offlineMode)
+		// In server mode the result comes from the server (ShowServerResult),
+		// so the old local ads/reward flow must not run.
+		if (PhotonNetwork.offlineMode || (NetClient.Instance != null && NetClient.Instance.IsReady))
 		{
 			return;
 		}
@@ -68,6 +70,30 @@ public class PlayerRoundManager
 			}
 		}, TimerData);
 		TimerData.CancelOnLoad = false;
+	}
+
+	public static void ShowServerResult(int kills, int deaths, int headshots, long money, long xp)
+	{
+		if (kills == 0 && deaths == 0 && headshots == 0 && money == 0L && xp == 0L)
+		{
+			return;
+		}
+		string text = Localization.Get("Money") + ": +" + money + "\nXP: +" + xp + "\n" +
+			Localization.Get("Kills") + ": +" + kills + "\n" +
+			Localization.Get("HeadshotKills") + ": +" + headshots + "\n" +
+			Localization.Get("Deaths") + ": +" + deaths;
+		TimerData = new vp_Timer.Handle();
+		vp_Timer.In(1f, () =>
+		{
+			mPopUp.ShowPopup(text, Localization.Get("Game Information"), "Ok", CloseServerPopup);
+		}, TimerData);
+		TimerData.CancelOnLoad = false;
+	}
+
+	private static void CloseServerPopup()
+	{
+		mPopUp.HideAll("Menu");
+		EventManager.Dispatch("AccountUpdate");
 	}
 
 	private static void ShowPopup()

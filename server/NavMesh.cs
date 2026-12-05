@@ -77,7 +77,7 @@ public sealed class NavMesh
     private const float MaxJumpUp = 1.38f;
     private const float MaxJumpDist = 2.7f;
     private const float MaxDrop = 6f;
-    private const int CacheVersion = 8;
+    private const int CacheVersion = 11;
     private const string CacheMagic = "VLNAV006";
 
     /// <summary>
@@ -581,27 +581,38 @@ public sealed class NavMesh
             }
 
             // Landing may sit just above the trigger box (player leaves the
-            // volume at the top). Connect the lowest node to that landing.
-            float minY = float.MaxValue, maxY = float.MinValue;
+            // volume at the top). Tall shafts (the Playground zombie spawn)
+            // have no node inside near the top, so the old short-volume-only
+            // fallback left them disconnected: zombies circled in the pit
+            // forever. Always look for a walkable landing just above the box.
+            float minY = float.MaxValue;
             int low = -1;
             foreach (int i in inside)
             {
                 float y = nav.Nodes[i].Pos.Y;
                 if (y < minY) { minY = y; low = i; }
-                if (y > maxY) maxY = y;
             }
-            if (maxY - minY < 1.2f && low >= 0)
+            Vector3 center = new(
+                (cl.Box.Min.X + cl.Box.Max.X) * 0.5f,
+                cl.Box.Max.Y,
+                (cl.Box.Min.Z + cl.Box.Max.Z) * 0.5f);
+            // A ladder often starts a metre above the floor: the volume
+            // itself has no node at the bottom, so the nearest walkable node
+            // below it must become the takeoff.
+            int takeoff = low;
+            // The margin used by Contains can pull surface nodes into the
+            // box; if the lowest "inside" node is already near the top, the
+            // shaft has no bottom node and we need the floor underneath it.
+            if (takeoff < 0 || nav.Nodes[takeoff].Pos.Y > cl.Box.Min.Y + 1.0f)
+                takeoff = FindNodeBelow(nav, center, cl.Box, 3.0f, 2.5f);
+            if (takeoff >= 0)
             {
-                Vector3 center = new(
-                    (cl.Box.Min.X + cl.Box.Max.X) * 0.5f,
-                    cl.Box.Max.Y,
-                    (cl.Box.Min.Z + cl.Box.Max.Z) * 0.5f);
-                int top = FindNodeNear(nav, center, 4.0f, 4.0f, cl.Box);
-                if (top >= 0 && nav.Nodes[top].Pos.Y > nav.Nodes[low].Pos.Y + 0.8f)
+                int top = FindLandingAbove(nav, center, cl.Box, 4.0f, 3.5f);
+                if (top >= 0 && nav.Nodes[top].Pos.Y > nav.Nodes[takeoff].Pos.Y + 0.8f)
                 {
-                    float cost = (nav.Nodes[top].Pos.Y - nav.Nodes[low].Pos.Y) * 1.8f + 1f;
-                    AddLink(nav.Nodes[low], top, LinkKind.Climb, cost, c);
-                    AddLink(nav.Nodes[top], low, LinkKind.Climb, cost, c);
+                    float cost = (nav.Nodes[top].Pos.Y - nav.Nodes[takeoff].Pos.Y) * 1.8f + 1f;
+                    AddLink(nav.Nodes[takeoff], top, LinkKind.Climb, cost, c);
+                    AddLink(nav.Nodes[top], takeoff, LinkKind.Climb, cost, c);
                 }
             }
         }
@@ -614,6 +625,60 @@ public sealed class NavMesh
             if (link.To == to && link.Kind == kind) return;
         }
         from.Links.Add(new Link(to, kind, cost, aux));
+    }
+
+    /// <summary>The walkable floor node under a climb volume, used as the
+    /// takeoff when the volume starts above the floor and contains no node
+    /// at its bottom.</summary>
+    private static int FindNodeBelow(NavMesh nav, Vector3 center, TriggerBox box, float maxDistance, float maxDepth)
+    {
+        int best = -1;
+        float bestScore = float.MaxValue;
+        for (int i = 0; i < nav.Nodes.Length; i++)
+        {
+            Vector3 p = nav.Nodes[i].Pos;
+            if (p.Y > box.Min.Y + 0.3f) continue;
+            if (p.Y < box.Min.Y - maxDepth) continue;
+            float dx = p.X - center.X;
+            float dz = p.Z - center.Z;
+            float hd = MathF.Sqrt(dx * dx + dz * dz);
+            if (hd > maxDistance) continue;
+            if (nav.Nodes[i].Links.Count == 0) continue;
+            float score = hd + (box.Min.Y - p.Y) * 1.2f;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>A walkable node just above a climb volume's top. The regular
+    /// FindNodeNear excludes everything inside the box (with a 0.35 margin),
+    /// which also throws away the surface node sitting right on the hatch.</summary>
+    private static int FindLandingAbove(NavMesh nav, Vector3 center, TriggerBox box, float maxDistance, float maxHeight)
+    {
+        int best = -1;
+        float bestScore = float.MaxValue;
+        for (int i = 0; i < nav.Nodes.Length; i++)
+        {
+            Vector3 p = nav.Nodes[i].Pos;
+            if (p.Y < box.Max.Y - 0.25f) continue;
+            if (p.Y > box.Max.Y + maxHeight) continue;
+            float dx = p.X - center.X;
+            float dz = p.Z - center.Z;
+            float hd = MathF.Sqrt(dx * dx + dz * dz);
+            if (hd > maxDistance) continue;
+            if (nav.Nodes[i].Links.Count == 0) continue;
+            float score = hd + MathF.Abs(p.Y - box.Max.Y) * 1.5f;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = i;
+            }
+        }
+        return best;
     }
 
     private static int FindNodeNear(NavMesh nav, Vector3 pos, float maxDistance, float maxHeight, TriggerBox exclude)

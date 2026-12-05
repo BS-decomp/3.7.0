@@ -124,6 +124,16 @@ static int Probe(string[] args)
 
     NavMesh nav = NavMesh.LoadOrBuild(map);
     Console.WriteLine($"map {key} nav={nav.Nodes.Length} tris={map.Solid.Length} min={map.Min} max={map.Max}");
+    foreach (ClimbVolume cl in map.Climbs)
+    {
+        Vector3 cc = new((cl.Box.Min.X + cl.Box.Max.X) * 0.5f,
+                         (cl.Box.Min.Y + cl.Box.Max.Y) * 0.5f,
+                         (cl.Box.Min.Z + cl.Box.Max.Z) * 0.5f);
+        if (MathF.Abs(cc.X - from.X) > 30f || MathF.Abs(cc.Z - from.Z) > 30f) continue;
+        Console.WriteLine($"climb min=({cl.Box.Min.X:F1},{cl.Box.Min.Y:F1},{cl.Box.Min.Z:F1}) max=({cl.Box.Max.X:F1},{cl.Box.Max.Y:F1},{cl.Box.Max.Z:F1})");
+        foreach (int ci in nav.NearestNodes(cc, 3.5f, 4.0f, 5))
+            Console.WriteLine($"   cnode {ci} ({nav.Nodes[ci].Pos.X:F2},{nav.Nodes[ci].Pos.Y:F2},{nav.Nodes[ci].Pos.Z:F2}) links={nav.Nodes[ci].Links.Count}");
+    }
 
     List<int> cache = new();
     Vector3 p = from;

@@ -380,7 +380,27 @@ public class UIGameManager : MonoBehaviour
 
 	public void OnExitServer()
 	{
+		if (NetClient.Instance != null && NetClient.Instance.IsReady && NetClient.Instance.RoomId >= 0)
+		{
+			NetClient.Instance.LeaveRoom();
+			StartCoroutine(ExitServerRoutine());
+			return;
+		}
 		PhotonNetwork.LeaveRoom();
+	}
+
+	private System.Collections.IEnumerator ExitServerRoutine()
+	{
+		float timeout = 0f;
+		while (timeout < 2f && NetClient.Instance != null && NetClient.Instance.RoomId >= 0)
+		{
+			timeout += Time.unscaledDeltaTime;
+			yield return null;
+		}
+		if (PhotonNetwork.room != null)
+		{
+			PhotonNetwork.LeaveRoom();
+		}
 	}
 
 	private void OnLeftRoom()

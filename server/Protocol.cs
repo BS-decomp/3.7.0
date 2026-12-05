@@ -2,7 +2,7 @@ namespace VlalStrike.Server;
 
 public static class Protocol
 {
-    public const int Version = 5;
+    public const int Version = 6;
 
     // client -> server
     public const byte CHello = 1;
@@ -36,6 +36,8 @@ public static class Protocol
     public const byte SNameDeny = 112;
     public const byte SCorrect = 113;
     public const byte SPlayers = 114;
+    public const byte SMapChange = 115;
+    public const byte SMatchResult = 116;
 
     // event kinds
     public const byte EShot = 1;
