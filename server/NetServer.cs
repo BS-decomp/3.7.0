@@ -12,6 +12,7 @@ public sealed class NetServer
     {
         public NetPeer Peer = null!;
         public bool Authed;
+        public bool IsBot;
         public int PlayerId;
         public string AccountId = "";
         public string Name = "";
@@ -38,7 +39,7 @@ public sealed class NetServer
     {
         _config = config;
         _db = db;
-        _rooms = new RoomManager(maps, config.MaxRooms, rules);
+        _rooms = new RoomManager(maps, config.MaxRooms, rules, db);
         _listener = new EventBasedNetListener();
         _net = new NetManager(_listener)
         {
@@ -96,7 +97,10 @@ public sealed class NetServer
         {
             Peer = peer,
             ConnectedAt = Now,
-            WindowStart = Now
+            WindowStart = Now,
+            // Built-in bots connect from loopback. They must not write their
+            // simulated stats into real accounts.
+            IsBot = peer.Address.Equals(IPAddress.Loopback)
         };
         _sessions[peer] = session;
         Log($"peer connected {peer.Address}:{peer.Port} id={peer.Id}");
@@ -261,8 +265,11 @@ public sealed class NetServer
         w.Put(profile.Name);
         w.Put(profile.Currency);
         w.Put(profile.Xp);
+        w.Put(profile.Level);
         w.Put(profile.Kills);
         w.Put(profile.Deaths);
+        w.Put(profile.Headshots);
+        w.Put(profile.Gold);
         w.Put((ushort)Math.Min(profile.Items.Count, 65535));
         foreach (string item in profile.Items) w.Put(item);
         Send(session, w, DeliveryMethod.ReliableOrdered);
@@ -374,7 +381,8 @@ public sealed class NetServer
             Id = session.PlayerId,
             Peer = session.Peer,
             AccountId = session.AccountId,
-            Name = session.Name
+            Name = session.Name,
+            IsBot = session.IsBot
         };
 
         room.AddPlayer(player, Now);
@@ -410,10 +418,15 @@ public sealed class NetServer
         if (session.Room != null && session.Player != null)
         {
             Player player = session.Player;
-            _db.AddMatch(player.AccountId, player.Kills, player.Deaths,
-                player.Kills * 3L, player.Kills * 5L);
-            session.Room.RemovePlayer(player.Id, Now);
-            Log($"{player.Name} left room {session.Room.Id}");
+            Room room = session.Room;
+            MatchSummary? summary = room.RemovePlayer(player.Id, Now);
+            Log($"{player.Name} left room {room.Id} kills={summary?.Kills ?? 0} deaths={summary?.Deaths ?? 0} " +
+                $"headshots={summary?.Headshots ?? 0} money={summary?.Money ?? 0} xp={summary?.Xp ?? 0}");
+            if (notify && session.Authed)
+            {
+                SendProfile(session);
+                if (summary.HasValue) SendMatchResult(session, summary.Value);
+            }
         }
         session.Room = null;
         session.Player = null;
@@ -502,10 +515,25 @@ public sealed class NetServer
         w.Put(profile.Name);
         w.Put(profile.Currency);
         w.Put(profile.Xp);
+        w.Put(profile.Level);
         w.Put(profile.Kills);
         w.Put(profile.Deaths);
+        w.Put(profile.Headshots);
+        w.Put(profile.Gold);
         w.Put((ushort)Math.Min(profile.Items.Count, 65535));
         foreach (string item in profile.Items) w.Put(item);
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+    }
+
+    private void SendMatchResult(Session session, MatchSummary summary)
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.SMatchResult);
+        w.Put(summary.Kills);
+        w.Put(summary.Deaths);
+        w.Put(summary.Headshots);
+        w.Put(summary.Money);
+        w.Put(summary.Xp);
         Send(session, w, DeliveryMethod.ReliableOrdered);
     }
 

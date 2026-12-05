@@ -10,8 +10,11 @@ public sealed class Profile
     public string Name = "";
     public long Currency;
     public long Xp;
+    public int Level = 1;
     public int Kills;
     public int Deaths;
+    public int Headshots;
+    public long Gold;
     public List<string> Items = new();
     public bool IsNew;
 }
@@ -102,8 +105,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     name TEXT NOT NULL DEFAULT '',
     currency INTEGER NOT NULL DEFAULT 0,
     xp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 1,
     kills INTEGER NOT NULL DEFAULT 0,
     deaths INTEGER NOT NULL DEFAULT 0,
+    headshots INTEGER NOT NULL DEFAULT 0,
+    gold INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
 );
@@ -127,6 +133,10 @@ CREATE INDEX IF NOT EXISTS inventory_account ON inventory(account_id);
                 Console.WriteLine("db: added accounts.token_hash");
             }
 
+            EnsureColumn(c, "level", "INTEGER NOT NULL DEFAULT 1");
+            EnsureColumn(c, "headshots", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumn(c, "gold", "INTEGER NOT NULL DEFAULT 0");
+
             using (SqliteCommand idx = c.CreateCommand())
             {
                 idx.CommandText = "CREATE UNIQUE INDEX IF NOT EXISTS accounts_token ON accounts(token_hash) WHERE token_hash IS NOT NULL";
@@ -146,6 +156,15 @@ CREATE INDEX IF NOT EXISTS inventory_account ON inventory(account_id);
                 return true;
         }
         return false;
+    }
+
+    private static void EnsureColumn(SqliteConnection c, string column, string ddl)
+    {
+        if (HasColumn(c, "accounts", column)) return;
+        using SqliteCommand alter = c.CreateCommand();
+        alter.CommandText = "ALTER TABLE accounts ADD COLUMN " + column + " " + ddl;
+        alter.ExecuteNonQuery();
+        Console.WriteLine("db: added accounts." + column);
     }
 
     public Profile GetOrCreateByToken(string tokenHash)
@@ -207,7 +226,7 @@ VALUES ($id, $hash, '', $now, $now)";
         Profile profile = new() { AccountId = accountId, IsNew = created };
         using (SqliteCommand cmd = c.CreateCommand())
         {
-            cmd.CommandText = "SELECT name, currency, xp, kills, deaths FROM accounts WHERE id = $id";
+            cmd.CommandText = "SELECT name, currency, xp, level, kills, deaths, headshots, gold FROM accounts WHERE id = $id";
             cmd.Parameters.AddWithValue("$id", accountId);
             using SqliteDataReader r = cmd.ExecuteReader();
             if (r.Read())
@@ -215,8 +234,11 @@ VALUES ($id, $hash, '', $now, $now)";
                 profile.Name = r.GetString(0);
                 profile.Currency = r.GetInt64(1);
                 profile.Xp = r.GetInt64(2);
-                profile.Kills = r.GetInt32(3);
-                profile.Deaths = r.GetInt32(4);
+                profile.Level = r.GetInt32(3);
+                profile.Kills = r.GetInt32(4);
+                profile.Deaths = r.GetInt32(5);
+                profile.Headshots = r.GetInt32(6);
+                profile.Gold = r.GetInt64(7);
             }
         }
         using (SqliteCommand cmd = c.CreateCommand())
@@ -285,20 +307,72 @@ VALUES ($id, $hash, '', $now, $now)";
         }
     }
 
-    public void AddMatch(string accountId, int kills, int deaths, long money, long xp)
+    public void AddMatch(string accountId, int kills, int deaths, int headshots, long money, long xp)
     {
         lock (_lock)
         {
             using SqliteConnection c = Open();
-            using SqliteCommand cmd = c.CreateCommand();
-            cmd.CommandText = @"UPDATE accounts SET kills = kills + $k, deaths = deaths + $d,
-currency = MAX(0, currency + $money), xp = MAX(0, xp + $xp) WHERE id = $id";
-            cmd.Parameters.AddWithValue("$k", kills);
-            cmd.Parameters.AddWithValue("$d", deaths);
-            cmd.Parameters.AddWithValue("$money", money);
-            cmd.Parameters.AddWithValue("$xp", xp);
-            cmd.Parameters.AddWithValue("$id", accountId);
-            cmd.ExecuteNonQuery();
+            using SqliteTransaction tx = c.BeginTransaction();
+
+            int level = 1;
+            long currentXp = 0;
+            long currency = 0;
+            long gold = 0;
+            bool found = false;
+            using (SqliteCommand read = c.CreateCommand())
+            {
+                read.Transaction = tx;
+                read.CommandText = "SELECT level, xp, currency, gold FROM accounts WHERE id = $id";
+                read.Parameters.AddWithValue("$id", accountId);
+                using SqliteDataReader r = read.ExecuteReader();
+                if (r.Read())
+                {
+                    found = true;
+                    level = Math.Clamp(r.GetInt32(0), 1, 100);
+                    currentXp = Math.Max(0, r.GetInt64(1));
+                    currency = r.GetInt64(2);
+                    gold = r.GetInt64(3);
+                }
+            }
+            if (!found)
+            {
+                tx.Rollback();
+                return;
+            }
+
+            currentXp += Math.Max(0, xp);
+            currency += Math.Max(0, money);
+            while (level < 100)
+            {
+                long need = 150L + 150L * level;
+                if (currentXp < need) break;
+                currentXp -= need;
+                level++;
+                currency += 150;
+                gold += 5;
+            }
+            if (level >= 100)
+            {
+                long cap = 150L + 150L * 100;
+                if (currentXp > cap) currentXp = cap;
+            }
+
+            using (SqliteCommand cmd = c.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"UPDATE accounts SET kills = kills + $k, deaths = deaths + $d,
+headshots = headshots + $h, currency = $money, xp = $xp, level = $level, gold = $gold WHERE id = $id";
+                cmd.Parameters.AddWithValue("$k", Math.Max(0, kills));
+                cmd.Parameters.AddWithValue("$d", Math.Max(0, deaths));
+                cmd.Parameters.AddWithValue("$h", Math.Max(0, headshots));
+                cmd.Parameters.AddWithValue("$money", Math.Max(0, currency));
+                cmd.Parameters.AddWithValue("$xp", currentXp);
+                cmd.Parameters.AddWithValue("$level", level);
+                cmd.Parameters.AddWithValue("$gold", Math.Max(0, gold));
+                cmd.Parameters.AddWithValue("$id", accountId);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
         }
     }
 }

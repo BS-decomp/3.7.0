@@ -80,6 +80,42 @@ public class AccountManager : MonoBehaviour
 		gameObject.AddComponent<AccountManager>();
 	}
 
+	public static void ApplyServerProfile(string id, string name, long money, long xp, int level,
+		int kills, int deaths, int headshots, long gold)
+	{
+		if (instance == null)
+		{
+			Init();
+		}
+		if (instance == null)
+		{
+			return;
+		}
+		if (!string.IsNullOrEmpty(id))
+		{
+			AccountID = id;
+		}
+		instance.Data.AccountName = name ?? string.Empty;
+		instance.Data.Money = ClampToInt(money);
+		instance.Data.XP = ClampToInt(xp);
+		instance.Data.Level = Mathf.Clamp(level, 1, 100);
+		instance.Data.Kills = Mathf.Max(0, kills);
+		instance.Data.Deaths = Mathf.Max(0, deaths);
+		instance.Data.Headshot = Mathf.Max(0, headshots);
+		instance.Data.Gold = ClampToInt(gold);
+		if (isLocal)
+		{
+			SaveLocal();
+		}
+		EventManager.Dispatch("AccountUpdate");
+	}
+
+	private static int ClampToInt(long value)
+	{
+		if (value <= 0L) return 0;
+		return value >= int.MaxValue ? int.MaxValue : (int)value;
+	}
+
 	public static void LoginLocal()
 	{
 		if (instance == null)

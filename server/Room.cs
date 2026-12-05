@@ -40,12 +40,18 @@ public readonly struct WeaponDef
     }
 }
 
+public readonly record struct MatchSummary(int Kills, int Deaths, int Headshots, long Money, long Xp)
+{
+    public bool HasResult => Kills > 0 || Deaths > 0 || Headshots > 0 || Money > 0 || Xp > 0;
+}
+
 public sealed class Player
 {
     public int Id;
     public NetPeer Peer = null!;
     public string AccountId = "";
     public string Name = "";
+    public bool IsBot;
     public int Team;
     public bool Zombie;
     public Vector3 Position;
@@ -67,6 +73,14 @@ public sealed class Player
     public float ReloadEnd;
     public int Kills;
     public int Deaths;
+    public int Headshots;
+    public long PendingMoney;
+    public long PendingXp;
+    public int SessionKills;
+    public int SessionDeaths;
+    public int SessionHeadshots;
+    public long SessionMoney;
+    public long SessionXp;
     public float RespawnAt;
     public float SpawnProtect;
     public uint LastInputSeq;
@@ -95,9 +109,13 @@ public sealed class Player
 public sealed class Room
 {
     public const int TdmMaxScore = 100;
+    public const int ZombieMaxScore = 20;
     public const float TdmRoundTime = 900f;
     public const float ZombieRoundTime = 300f;
     public const float InfestationDelay = 20f;
+    public const float MatchEndDelay = 5f;
+    public const float MapChangeDelay = 5f;
+    public const float RoundEndDelay = 8f;
 
     public static bool Verbose;
 
@@ -109,12 +127,16 @@ public sealed class Room
     };
 
     private readonly Random _rng;
+    private readonly Db _db;
+    private readonly IReadOnlyList<MapData> _rotation;
+    private bool _matchOver;
+    private float _rotationUntil;
 
     public int Id { get; }
     public string Name { get; }
     public string Password { get; }
     public GameMode Mode { get; }
-    public MapData Map { get; }
+    public MapData Map { get; private set; }
     public int MaxPlayers { get; }
     public Dictionary<int, Player> Players { get; } = new();
     public RoundState State { get; private set; }
@@ -128,7 +150,8 @@ public sealed class Room
     public string LastMessage { get; private set; } = "";
     private float _nextPlayersAt;
 
-    public Room(int id, string name, string password, GameMode mode, MapData map, int maxPlayers, float now)
+    public Room(int id, string name, string password, GameMode mode, MapData map, int maxPlayers,
+        float now, Db db, IReadOnlyList<MapData> rotation)
     {
         Id = id;
         Name = name;
@@ -140,6 +163,8 @@ public sealed class Room
         LastActivity = now;
         _rng = new Random(id * 7919 + Environment.TickCount);
         State = RoundState.Waiting;
+        _db = db;
+        _rotation = rotation;
     }
 
     public int PlayerCount => Players.Count;
@@ -154,6 +179,14 @@ public sealed class Room
         player.LastInputSeq = 0;
         player.Kills = 0;
         player.Deaths = 0;
+        player.Headshots = 0;
+        player.PendingMoney = 0;
+        player.PendingXp = 0;
+        player.SessionKills = 0;
+        player.SessionDeaths = 0;
+        player.SessionHeadshots = 0;
+        player.SessionMoney = 0;
+        player.SessionXp = 0;
         player.Velocity = Vector3.Zero;
         player.Grounded = false;
 
@@ -177,25 +210,62 @@ public sealed class Room
         Players[player.Id] = player;
         Respawn(player, now);
 
-        if (Mode == GameMode.Tdm && State == RoundState.Waiting)
-            BeginRound(now);
-        else if (Mode == GameMode.Zombie && State == RoundState.Waiting && Players.Count >= 2)
-            BeginRound(now);
+        if (now >= _rotationUntil)
+        {
+            if (Mode == GameMode.Tdm && State == RoundState.Waiting)
+                BeginRound(now);
+            else if (Mode == GameMode.Zombie && State == RoundState.Waiting && Players.Count >= 2)
+                BeginRound(now);
+        }
 
         LastActivity = now;
         SendPlayers();
     }
 
-    public void RemovePlayer(int playerId, float now)
+    public MatchSummary? RemovePlayer(int playerId, float now)
     {
-        Players.Remove(playerId);
+        if (!Players.Remove(playerId, out Player? player)) return null;
+        MatchSummary summary = Settle(player);
         LastActivity = now;
         if (Mode == GameMode.Zombie && State == RoundState.PlayRound && Players.Count > 0)
         {
             if (HumansAlive() == 0) EndRound(2, now, "Zombies win");
         }
-        if (Players.Count == 0) State = RoundState.Waiting;
+        if (Players.Count == 0)
+        {
+            State = RoundState.Waiting;
+            ScoreBlue = 0;
+            ScoreRed = 0;
+            _matchOver = false;
+            _rotationUntil = 0f;
+        }
         if (Players.Count > 0) SendPlayers();
+        return summary.HasResult ? summary : null;
+    }
+
+    private MatchSummary Settle(Player p)
+    {
+        if (p.Kills > 0 || p.Deaths > 0 || p.Headshots > 0 || p.PendingMoney > 0 || p.PendingXp > 0)
+        {
+            if (!p.IsBot && !string.IsNullOrEmpty(p.AccountId))
+                _db.AddMatch(p.AccountId, p.Kills, p.Deaths, p.Headshots, p.PendingMoney, p.PendingXp);
+            p.SessionKills += p.Kills;
+            p.SessionDeaths += p.Deaths;
+            p.SessionHeadshots += p.Headshots;
+            p.SessionMoney += p.PendingMoney;
+            p.SessionXp += p.PendingXp;
+            p.Kills = 0;
+            p.Deaths = 0;
+            p.Headshots = 0;
+            p.PendingMoney = 0;
+            p.PendingXp = 0;
+        }
+        return new MatchSummary(p.SessionKills, p.SessionDeaths, p.SessionHeadshots, p.SessionMoney, p.SessionXp);
+    }
+
+    private void SettleMatch()
+    {
+        foreach (Player p in Players.Values) Settle(p);
     }
 
     public void Tick(float now, float dt)
@@ -205,8 +275,11 @@ public sealed class Room
         switch (State)
         {
             case RoundState.Waiting:
-                if (Mode == GameMode.Tdm && Players.Count >= 1) BeginRound(now);
-                else if (Mode == GameMode.Zombie && Players.Count >= 2) BeginRound(now);
+                if (now >= _rotationUntil)
+                {
+                    if (Mode == GameMode.Tdm && Players.Count >= 1) BeginRound(now);
+                    else if (Mode == GameMode.Zombie && Players.Count >= 2) BeginRound(now);
+                }
                 break;
             case RoundState.StartRound:
                 if (now >= StateUntil) StartPlay(now);
@@ -215,12 +288,25 @@ public sealed class Room
                 RoundTimer -= dt;
                 if (RoundTimer <= 0f)
                 {
-                    if (Mode == GameMode.Tdm) EndRound(ScoreBlue == ScoreRed ? 0 : (ScoreBlue > ScoreRed ? 1 : 2), now, "Time");
-                    else EndRound(1, now, "Survivors win");
+                    if (Mode == GameMode.Tdm)
+                        EndRound(ScoreBlue == ScoreRed ? 0 : (ScoreBlue > ScoreRed ? 1 : 2), now, "Time", true);
+                    else
+                        EndRound(1, now, "Survivors win");
                 }
                 break;
             case RoundState.EndRound:
-                if (now >= StateUntil) BeginRound(now);
+                if (now >= StateUntil)
+                {
+                    if (_matchOver)
+                    {
+                        SettleMatch();
+                        RotateMap(now);
+                    }
+                    else
+                    {
+                        BeginRound(now);
+                    }
+                }
                 break;
         }
 
@@ -258,8 +344,6 @@ public sealed class Room
 
     private void BeginRound(float now)
     {
-        ScoreBlue = 0;
-        ScoreRed = 0;
         LastMessage = "";
         if (Mode == GameMode.Tdm)
         {
@@ -316,16 +400,91 @@ public sealed class Room
         SendPlayers();
     }
 
-    private void EndRound(int winner, float now, string message)
+    private void EndRound(int winner, float now, string message, bool matchOver = false)
     {
         if (State == RoundState.EndRound) return;
         State = RoundState.EndRound;
-        StateUntil = now + 8f;
-        if (winner == 1) ScoreBlue++;
-        else if (winner == 2) ScoreRed++;
+
+        // TDM scores are kill counts, so the round winner does not add a point.
+        // Zombie scores are round wins, so the winning team gets one.
+        if (Mode == GameMode.Zombie)
+        {
+            if (winner == 1) ScoreBlue++;
+            else if (winner == 2) ScoreRed++;
+        }
+
+        bool over = matchOver ||
+                    (Mode == GameMode.Zombie && (ScoreBlue >= ZombieMaxScore || ScoreRed >= ZombieMaxScore));
+        _matchOver = over;
+        StateUntil = now + (over ? MatchEndDelay : RoundEndDelay);
+
+        if (over)
+        {
+            if (Mode == GameMode.Tdm)
+                message = winner == 1 ? "Blue wins the match" : winner == 2 ? "Red wins the match" : "Match draw";
+            else
+                message = ScoreBlue >= ZombieMaxScore ? "Survivors win the match" : "Zombies win the match";
+        }
+
         LastMessage = message;
         BroadcastRound(message);
         SendPlayers();
+    }
+
+    private void RotateMap(float now)
+    {
+        ScoreBlue = 0;
+        ScoreRed = 0;
+        _matchOver = false;
+
+        MapData next = PickNextMap();
+        if (!ReferenceEquals(next, Map))
+        {
+            Map = next;
+            Console.WriteLine($"[room {Id}] map changed to {Map.Category}/{Map.Name}");
+        }
+
+        foreach (Player p in Players.Values) Respawn(p, now);
+
+        State = RoundState.Waiting;
+        _rotationUntil = now + MapChangeDelay;
+        LastMessage = "Next map: " + Map.Name;
+        BroadcastRound(LastMessage);
+        BroadcastMapChange();
+        SendPlayers();
+    }
+
+    private MapData PickNextMap()
+    {
+        if (_rotation.Count <= 1) return Map;
+        int candidates = 0;
+        foreach (MapData map in _rotation)
+            if (!ReferenceEquals(map, Map)) candidates++;
+        if (candidates == 0) return Map;
+
+        int pick = _rng.Next(candidates);
+        foreach (MapData map in _rotation)
+        {
+            if (ReferenceEquals(map, Map)) continue;
+            if (pick-- == 0) return map;
+        }
+        return Map;
+    }
+
+    private void BroadcastMapChange()
+    {
+        foreach (Player p in Players.Values)
+        {
+            NetDataWriter w = new();
+            w.Put(Protocol.SMapChange);
+            w.Put(Map.Name);
+            w.Put(Map.Category);
+            w.Put(p.Position.X);
+            w.Put(p.Position.Y);
+            w.Put(p.Position.Z);
+            w.Put(p.Yaw);
+            p.Peer.Send(w, DeliveryMethod.ReliableOrdered);
+        }
     }
 
     public void Respawn(Player p, float now)
@@ -774,6 +933,10 @@ public sealed class Room
         if (killer != null && killer.Id != victim.Id)
         {
             killer.Kills++;
+            if (headshot) killer.Headshots++;
+            (long money, long xp) = KillReward(killer.Zombie, headshot);
+            killer.PendingMoney += money;
+            killer.PendingXp += xp;
             if (Mode == GameMode.Tdm)
             {
                 if (killer.Team == 1) ScoreBlue++;
@@ -806,10 +969,23 @@ public sealed class Room
         }
         else if (Mode == GameMode.Tdm)
         {
-            if (ScoreBlue >= TdmMaxScore) EndRound(1, now, "Blue win");
-            else if (ScoreRed >= TdmMaxScore) EndRound(2, now, "Red win");
+            if (ScoreBlue >= TdmMaxScore) EndRound(1, now, "Blue win", true);
+            else if (ScoreRed >= TdmMaxScore) EndRound(2, now, "Red win", true);
         }
         SendPlayers();
+    }
+
+    private (long money, long xp) KillReward(bool killerZombie, bool headshot)
+    {
+        if (Mode == GameMode.Tdm)
+            return headshot ? (7, 10) : (3, 5);
+
+        // Zombie survival, same values the client used locally:
+        // human -> zombie 5 XP / 4 money, headshot 10 / 5;
+        // zombie -> human 10 XP / 8 money, headshot 15 / 10.
+        if (killerZombie)
+            return headshot ? (10, 15) : (8, 10);
+        return headshot ? (5, 10) : (4, 5);
     }
 
     private int HumansAlive()
