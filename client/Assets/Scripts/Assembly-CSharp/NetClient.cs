@@ -28,6 +28,7 @@ public sealed class NetClient : MonoBehaviour
 
 	public State CurrentState { get; private set; }
 	public bool IsReady => CurrentState == State.Ready;
+	public bool LocalSession { get; private set; }
 	public string StatusText = "";
 
 	public string AccountId = "";
@@ -483,6 +484,10 @@ public sealed class NetClient : MonoBehaviour
 				return;
 			}
 			byte type = reader.GetByte();
+			if (LocalSession && IsGameplayPacket(type))
+			{
+				return;
+			}
 			switch (type)
 			{
 			case NetProtocol.SHello:
@@ -705,6 +710,10 @@ public sealed class NetClient : MonoBehaviour
 
 	private System.Collections.IEnumerator MapChangeRoutine(string map)
 	{
+		if (LocalSession)
+		{
+			yield break;
+		}
 		try
 		{
 			mPopUp.ShowText(Localization.Get("Loading") + "...");
@@ -727,6 +736,10 @@ public sealed class NetClient : MonoBehaviour
 		LevelManager.LoadLevel(map);
 		yield return null;
 		yield return null;
+		if (LocalSession)
+		{
+			yield break;
+		}
 		SpawnLocalPlayer();
 	}
 
@@ -1266,7 +1279,7 @@ public sealed class NetClient : MonoBehaviour
 
 	public void SendInput(uint seq, float moveX, float moveZ, float yaw, float pitch, byte buttons)
 	{
-		if (_peer == null || !IsReady)
+		if (LocalSession || _peer == null || !IsReady)
 		{
 			return;
 		}
@@ -1283,7 +1296,7 @@ public sealed class NetClient : MonoBehaviour
 
 	public void SendPos(Vector3 pos, float yaw, float pitch)
 	{
-		if (_peer == null || !IsReady)
+		if (LocalSession || _peer == null || !IsReady)
 		{
 			return;
 		}
@@ -1409,6 +1422,57 @@ public sealed class NetClient : MonoBehaviour
 		_peer.Send(w, DeliveryMethod.ReliableOrdered);
 	}
 
+	public void BeginLocalSession()
+	{
+		if (LocalSession)
+		{
+			return;
+		}
+		LocalSession = true;
+		if (_peer != null && RoomId >= 0)
+		{
+			LeaveRoom();
+		}
+		ResetMatchState();
+		Debug.Log("[Net] local session started: gameplay sync disabled");
+		VlalLog.Info("local session started");
+	}
+
+	public void EndLocalSession()
+	{
+		if (!LocalSession)
+		{
+			return;
+		}
+		LocalSession = false;
+		Debug.Log("[Net] local session ended: gameplay sync enabled");
+		VlalLog.Info("local session ended");
+	}
+
+	private void ResetMatchState()
+	{
+		RoomId = -1;
+		RoomMap = "";
+		RoomCategory = "";
+		Players.Clear();
+		_playersSignature = "";
+		_pendingLocalRespawn.Valid = false;
+		_localDead = false;
+		HasMatchResult = false;
+		if (NetPlayers.Instance != null)
+		{
+			NetPlayers.Instance.ClearRemotes();
+		}
+	}
+
+	private static bool IsGameplayPacket(byte type)
+	{
+		return type == NetProtocol.SJoinOk || type == NetProtocol.SSnapshot ||
+			type == NetProtocol.SEvent || type == NetProtocol.SCorrect ||
+			type == NetProtocol.SPlayers || type == NetProtocol.SMapChange ||
+			type == NetProtocol.SLeft || type == NetProtocol.SMatchResult;
+	}
+
 	public void SetName(string name)
 	{
 		if (_peer == null)
@@ -1475,6 +1539,10 @@ public sealed class NetClient : MonoBehaviour
 
 	private System.Collections.IEnumerator SpawnRoutine()
 	{
+		if (LocalSession)
+		{
+			yield break;
+		}
 		EnsureNetPlayers();
 		float wait = 0f;
 		while (wait < 10f)
@@ -1515,6 +1583,10 @@ public sealed class NetClient : MonoBehaviour
 			yield break;
 		}
 
+		if (LocalSession)
+		{
+			yield break;
+		}
 		PlayerInput input = controller.PlayerInput;
 		input.PlayerTeam = (Team)MyTeam;
 		input.SetHealth(100);

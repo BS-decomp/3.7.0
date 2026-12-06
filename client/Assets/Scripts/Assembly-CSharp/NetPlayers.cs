@@ -84,7 +84,7 @@ public sealed class NetPlayers : MonoBehaviour
 	private void Update()
 	{
 		NetClient client = NetClient.Instance;
-		if (client == null || !client.IsReady)
+		if (client == null || !client.IsReady || client.LocalSession || client.RoomId < 0)
 		{
 			return;
 		}
@@ -139,7 +139,8 @@ public sealed class NetPlayers : MonoBehaviour
 
 	public void OnCorrection(Vector3 pos, float yaw)
 	{
-		if (_local == null)
+		NetClient client = NetClient.Instance;
+		if (client == null || client.LocalSession || client.RoomId < 0 || _local == null)
 		{
 			return;
 		}

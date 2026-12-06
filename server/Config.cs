@@ -9,6 +9,8 @@ public sealed class Config
     public int MaxRooms = 512;
     public int TickRate = 30;
     public bool Verbose;
+    public bool Diag;
+    public float Seconds; // 0 = run until Ctrl-C
 
     // Built-in bots. The server owns them, so a restart brings the rooms back
     // without a separate --bot process.
@@ -47,6 +49,8 @@ public sealed class Config
                 case "--max-rooms": config.MaxRooms = int.TryParse(Next(), out int maxRooms) ? maxRooms : config.MaxRooms; break;
                 case "--tick": config.TickRate = Math.Clamp(int.TryParse(Next(), out int tick) ? tick : config.TickRate, 10, 60); break;
                 case "--verbose": config.Verbose = true; break;
+                case "--diag": config.Diag = true; break;
+                case "--seconds": config.Seconds = MathF.Max(0f, float.TryParse(Next(), out float secs) ? secs : config.Seconds); break;
                 case "--bots-min": config.BotsMin = Math.Max(0, int.TryParse(Next(), out int botsMin) ? botsMin : config.BotsMin); break;
                 case "--bots-max": config.BotsMax = Math.Max(0, int.TryParse(Next(), out int botsMax) ? botsMax : config.BotsMax); break;
                 case "--bot-rooms": config.BotRooms = Math.Clamp(int.TryParse(Next(), out int botRooms) ? botRooms : config.BotRooms, 1, 64); break;
@@ -61,7 +65,7 @@ public sealed class Config
                     break;
                 case "--help":
                 case "-h":
-                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --bots-min 90 --bots-max 120 --bot-rooms 15 --no-bots --verbose");
+                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --bots-min 90 --bots-max 120 --bot-rooms 15 --no-bots --verbose --diag --seconds 60");
                     Environment.Exit(0);
                     break;
             }

@@ -13,6 +13,10 @@ public static class Bot
     public static long PathCalls;
     public static int PathFails;
 
+    // A0: counters for tuning. Off by default, set by --diag or
+    // VLAL_BOT_DIAG=1. With Diag off very little is paid in the hot path.
+    public static bool Diag;
+
     private sealed class Shared
     {
         public int RoomId;
@@ -110,8 +114,7 @@ public static class Bot
         public bool WasClimbing;
         public float NextClimbLogAt;
         public int TargetId = -1;
-        public float TargetSeenAt;
-        public float LastTargetSeenAt;
+        public float LastTargetSeenAt = -100f;
         public float AcquiredAt;
         public bool ShotLogged;
         public double ReactMs;
@@ -119,11 +122,42 @@ public static class Bot
         public bool Firing;
         public float FireUntil;
         public float NextBurstAt;
+
+        // A2: the fighting half of the AI runs on the 30 Hz input tick.
+        // ReactionAt is the first input frame the enemy was really visible
+        // plus ReactionTime, so the delay no longer quantises to the 10 Hz
+        // planner tick. The Visible* cache is what the planner reads.
+        public float ReactionAt;
+        public float LastCombatAt;
+        public float LastVisibleAt = -100f;
+        public Vector3 VisiblePos;
+        public float VisibleDist;
+        public float VisibleYaw;
+        public float VisiblePitch;
+        public bool HasEngaged;
+        public bool SuppressHoldActive;
+        public double CombatMs;
+        public int CombatCalls;
+
+        // A0 diagnostics: fire/silence while a target is visible, idle wish in
+        // combat, largest yaw step per 30 Hz tick and raw reaction samples.
+        public float DiagAt = -1f;
+        public float DiagVisibleTime;
+        public float DiagFireTime;
+        public float DiagZeroTime;
+        public float DiagMaxSilence;
+        public float DiagSilenceStart = -1f;
+        public float DiagMaxYaw;
+        public float DiagPrevYaw;
+        public bool DiagHasPrevYaw;
+        public readonly List<float> DiagReact = new();
         public float AimJitterYaw;
         public float AimJitterPitch;
         public float NextJitterAt;
         public int StrafeDir = 1;
         public float NextStrafeAt;
+        public float NextPushAt;
+        public float PushUntil;
         public float NextWeaponAt;
         public int WeaponSlot = 2;
         public int WeaponId = 12;
@@ -191,6 +225,17 @@ public static class Bot
         public float AimErrorYaw;
         public float AimErrorPitch;
         public float AimErrorUntil;
+        // A4: ramp the first-shot error in over a few frames and give every
+        // bot its own breathing sway.
+        public float AimErrorStart;
+        public float BreathFreq = 1f;
+        public float BreathPhase;
+
+        // A1: last aim point where the enemy was really visible. Lets a burst
+        // finish when line of sight blinks for a frame or two.
+        public float LastAimYaw;
+        public float LastAimPitch;
+        public bool LastAimValid;
 
         // Circling / ledge / cover state.
         public float NextPosSampleAt;
@@ -268,13 +313,71 @@ public static class Bot
         public float BadThreatUntil;
         public float NextHuntLogAt;
 
+        // A1 tuning. Every number the fire/suppression/cover changes use lives
+        // here, so a value can be dialled back without touching the logic.
+        private static class BotTune
+        {
+            public const float FireConeBase = 10f;   // fire cone at 0 m, degrees
+            public const float FireConePerM = 0.25f; // widens with distance
+            public const float FireConeMax = 20f;    // cap, degrees
+            public const float BurstBreakMul = 1.6f; // a burst dies only past cone * this
+            public const float BurstMin = 0.45f;
+            public const float BurstMax = 0.95f;
+            public const float PauseMin = 0.06f;
+            public const float PauseMax = 0.20f;
+            public const float PauseSkillScale = 0.6f; // pause *= scale + 0.8 * (1 - skill)
+            public const float FireMemory = 0.25f;     // fire at the last seen point, seconds
+            public const float FireLost = 0.20f;       // drop the burst after this much no-LOS
+            public const float SuppressSelf = 1.1f;    // metres from the chest
+            public const float SuppressExit = 0.9f;    // metres from the next path point
+            public const float SuppressFlankAfter = 1.6f;
+            public const float SuppressStep = 0.85f;   // sideways while held
+            public const float SuppressBack = 0.25f;
+            public const float CoverHpFrac = 0.35f;
+            public const float KiteBack = 0.7f;
+            public const float KiteSide = 0.55f;
+
+            // A2: reaction and the split between the fighting tick (30 Hz)
+            // and the planner tick (10-14 Hz).
+            public const float ReactMin = 0.13f;      // 130 ms...
+            public const float ReactJitter = 0.05f;   // ...plus up to 50 ms
+            public const float PeekReset = 0.16f;     // LOS gap that counts as a new peek
+            public const float PeekAimScale = 0.35f;  // re-peek first-shot error share
+            public const float PeekErrorDur = 0.25f;  // ...and it settles this fast
+            public const float VisibleGrace = 0.10f;  // planner trusts the cache this long
+            public const float AimDecay = 0.8f;       // first-shot error decay, seconds
+
+            // A3: movement. Shorter fallback probes, faster strafes and a
+            // periodic push so a close fight keeps moving.
+            public const float ShortProbeMul = 0.5f;    // fallback probe share
+            public const float StrafeMin = 0.45f;
+            public const float StrafeJitter = 0.60f;
+            public const float StrafeFlip = 0.75f;
+            public const float PushEveryMin = 3.5f;
+            public const float PushEveryJitter = 3.5f;
+            public const float PushMin = 0.8f;
+            public const float PushJitter = 0.7f;
+            public const float CombatDecide = 0.05f;   // direction refresh in combat
+
+            // A4: aim. Step caps, distance-scaled first-shot error, breathing
+            // and movement jitter so bots are human, not turrets.
+            public const float MaxYawStep = 20f;      // degrees per 30 Hz frame
+            public const float MaxAiStep = 55f;       // degrees per 10 Hz AI tick
+            public const float ErrorMin = 1.2f;       // first-shot error, degrees
+            public const float ErrorMax = 4.2f;
+            public const float ErrorPerM = 0.06f;
+            public const float ErrorRamp = 0.06f;     // seconds to full error
+            public const float BreathAmp = 0.55f;     // degrees
+            public const float JitterMove = 0.6f;     // extra jitter while moving
+        }
+
         public BotClient(string name, Shared shared, int accountIndex = 0)
         {
             Name = name;
             Shared = shared;
             Rng = new Random(name.GetHashCode() ^ Environment.TickCount ^ accountIndex);
             AimSkill = 0.58f + (float)Rng.NextDouble() * 0.34f;
-            ReactionTime = 0.18f + (float)Rng.NextDouble() * 0.12f;
+            ReactionTime = BotTune.ReactMin + (float)Rng.NextDouble() * BotTune.ReactJitter;
             Aggression = 0.25f + (float)Rng.NextDouble() * 0.75f;
             Patience = 0.20f + (float)Rng.NextDouble() * 0.80f;
             Curiosity = 0.20f + (float)Rng.NextDouble() * 0.80f;
@@ -550,7 +653,7 @@ public static class Bot
                                         Vector3 exit = Path[PathIndex] + new Vector3(0f, 1.0f, 0f);
                                         exitDist = DistancePointSegment(exit, shotFrom, shotEnd);
                                     }
-                                    if (selfDist < 1.8f || exitDist < 1.5f)
+                                    if (selfDist < BotTune.SuppressSelf || exitDist < BotTune.SuppressExit)
                                     {
                                         if (ClockNow - SuppressedAt > 1.2f)
                                             SuppressedStartAt = ClockNow;
@@ -635,6 +738,16 @@ public static class Bot
                                 AimErrorYaw = 0f;
                                 AimErrorPitch = 0f;
                                 AimErrorUntil = 0f;
+                                // A2: a new life re-learns the fight from
+                                // scratch, no stale reaction or cached angle.
+                                ReactionAt = 0f;
+                                LastVisibleAt = -100f;
+                                LastTargetSeenAt = -100f;
+                                TargetId = -1;
+                                HasEngaged = false;
+                                LastAimValid = false;
+                                LastCombatAt = 0f;
+                                OutFire = false;
                                 RecentPositions.Clear();
                                 Yaw = yaw;
                                 Pitch = 0f;
@@ -1172,7 +1285,7 @@ public static class Bot
                 HasGoal = true;
                 DefenseGoal = false;
                 GoalIsClimb = goal.Y > MyPos.Y + 0.4f;
-                Console.WriteLine($"[suppress] {Name} flank after 10s from=({SuppressFrom.X:F1},{SuppressFrom.Y:F1},{SuppressFrom.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
+                Console.WriteLine($"[suppress] {Name} flank after {BotTune.SuppressFlankAfter:F1}s from=({SuppressFrom.X:F1},{SuppressFrom.Y:F1},{SuppressFrom.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
                 return true;
             }
             return TrySetRoamPath(now, 8f);
@@ -1883,6 +1996,15 @@ public static class Bot
                 NextWeaponAt = now + 30f;
             }
 
+            // A2: scanning for enemies, tracking them and pulling the trigger
+            // runs on every 30 Hz input tick. Only the planner below (paths,
+            // navmesh, cover, tactics, hearing) stays at 10-14 Hz: that is
+            // what made the old 30 Hz AI too expensive for 120 bots.
+            long combatStart = Stopwatch.GetTimestamp();
+            UpdateCombat(now);
+            CombatMs += (Stopwatch.GetTimestamp() - combatStart) * 1000.0 / Stopwatch.Frequency;
+            CombatCalls++;
+
             // The input heartbeat runs every tick; the expensive AI runs at
             // 10 Hz. With 120 bots on one thread the old 30 Hz AI starved the
             // input, the server dropped everyone as AFK and they entered a
@@ -1932,63 +2054,35 @@ public static class Bot
                 TravelAt = now + 1f;
             }
 
-            bool hasVisible = false;
-            int visibleId = -1;
-            float visibleDist = 0f;
-            VisibleNow.Clear();
-            if (Aim) hasVisible = TryFindTarget(out visibleId, out visibleDist);
-            HasVisibleTarget = hasVisible;
-            VisibleTargetId = hasVisible ? visibleId : -1;
+            bool hasVisible;
+            int visibleId;
+            float visibleDist;
+            if (zombieMode)
+            {
+                // Zombie and survivor perception stays on the slow tick: both
+                // keep their own aim and fire code further down.
+                hasVisible = ScanTargets(now, out visibleId, out visibleDist);
+            }
+            else
+            {
+                // A2: the 30 Hz combat tick already scanned and acquired.
+                hasVisible = now - LastVisibleAt < BotTune.VisibleGrace;
+                visibleId = VisibleTargetId;
+                visibleDist = VisibleDist;
+            }
             foreach (int vid in VisibleNow)
             {
                 if (Targets.TryGetValue(vid, out var vt))
                     RememberEnemy(vid, vt.Pos, now);
             }
-            Vector3 visiblePos = hasVisible ? Targets[visibleId].Pos : Vector3.Zero;
-            float visibleYaw = 0f;
-            float visiblePitch = 0f;
+            Vector3 visiblePos = hasVisible ? VisiblePos : Vector3.Zero;
+            float visibleYaw = VisibleYaw;
+            float visiblePitch = VisiblePitch;
 
-            if (hasVisible)
+            if (!hasVisible)
             {
-                if (visibleId != TargetId)
-                {
-                    // A one-tick line-of-sight flicker must not restart the
-                    // reaction timer; keep it if the same enemy was seen
-                    // within the last 1.2 seconds.
-                    if (now - LastTargetSeenAt > 1.2f)
-                    {
-                        TargetSeenAt = now;
-                        AcquiredAt = now;
-                        ShotLogged = false;
-                        AimErrorYaw = ((float)Rng.NextDouble() - 0.5f) * 9f;
-                        AimErrorPitch = ((float)Rng.NextDouble() - 0.5f) * 6f;
-                        AimErrorUntil = now + 0.55f + (float)Rng.NextDouble() * 0.55f;
-                    }
-                    TargetId = visibleId;
-                }
-                LastTargetSeenAt = now;
-
-                Vector3 aimPoint = visiblePos + new Vector3(0f, 1.15f, 0f);
-                Vector3 eye = MyPos + new Vector3(0f, 1.62f, 0f);
-                Vector3 delta = aimPoint - eye;
-                float horiz = MathF.Sqrt(delta.X * delta.X + delta.Z * delta.Z);
-                visibleYaw = MathF.Atan2(delta.X, delta.Z) * Rad2Deg;
-                visiblePitch = -MathF.Atan2(delta.Y, MathF.Max(0.01f, horiz)) * Rad2Deg;
-
-                if (now >= NextJitterAt)
-                {
-                    NextJitterAt = now + 0.35f + (float)Rng.NextDouble() * 0.4f;
-                    float spread = 1.2f + MathF.Min(3.5f, visibleDist * 0.07f);
-                    spread *= 1.9f - AimSkill;
-                    AimJitterYaw = ((float)Rng.NextDouble() - 0.5f) * spread;
-                    AimJitterPitch = ((float)Rng.NextDouble() - 0.5f) * spread * 0.7f;
-                }
-            }
-            else
-            {
-                Firing = false;
                 // Keep TargetId as short-term memory: reacquiring the same
-                // enemy within 1.2 s should not look like a brand-new target.
+                // enemy shortly after should not look like a brand-new target.
                 // If the enemy just stepped behind cover, go and check that
                 // corner once, then forget it.
                 if (TargetId >= 0 && now - LastTargetSeenAt < 0.45f &&
@@ -2038,8 +2132,11 @@ public static class Bot
             bool jumpNow = false;
 
             bool covering = now < CoverUntil;
+            bool lowHp = MyHealth < MyMaxHealth * BotTune.CoverHpFrac;
+            // Cover only while nobody is in sight or while reloading: running
+            // behind a wall with a visible enemy just made the bots silent.
             if (!PathClimbing && !covering && now >= NextCoverAt &&
-                (MyReloading || MyHealth < MyMaxHealth * 0.35f) &&
+                (MyReloading || (lowHp && !hasVisible)) &&
                 (hasVisible || (HasSound && now - SoundAt < 4f)))
             {
                 NextCoverAt = now + 2.5f;
@@ -2061,11 +2158,11 @@ public static class Bot
                     Suppressed = false;
                     SuppressedStartAt = -100f;
                 }
-                else if (now - SuppressedStartAt > 10f && !PathClimbing)
+                else if (now - SuppressedStartAt > BotTune.SuppressFlankAfter && !PathClimbing)
                 {
-                    // The enemy has held this line for ten seconds: stop
-                    // waiting and take another angle instead of standing
-                    // behind the same wall for the whole round.
+                    // The enemy has held this line for a moment: stop waiting
+                    // and take another angle instead of standing behind the
+                    // same wall for the whole round.
                     Suppressed = false;
                     SuppressedStartAt = -100f;
                     SuppressExitUntil = now + 1.0f;
@@ -2083,7 +2180,17 @@ public static class Bot
 
             if (suppressHold)
             {
-                wish = Vector3.Zero;
+                // No longer a statue: slide sideways off the line the bullets
+                // came from while still facing the threat.
+                Vector3 away = SuppressFrom - MyPos;
+                away.Y = 0f;
+                if (away.LengthSquared() > 0.01f)
+                {
+                    away = Vector3.Normalize(away);
+                    Vector3 side = new Vector3(-away.Z, 0f, away.X) * AvoidSide;
+                    wish = ChooseDirection(side * BotTune.SuppressStep - away * BotTune.SuppressBack, 1.6f);
+                    if (wish.LengthSquared() < 0.0001f) wish = side * 0.8f;
+                }
                 jumpNow = false;
                 sprint = false;
             }
@@ -2109,8 +2216,14 @@ public static class Bot
                 }
                 else
                 {
-                    wish = Vector3.Zero;
+                    // The cover route vanished. Do not freeze: slide away from
+                    // the threat and keep the fight.
+                    Vector3 from = hasVisible ? visiblePos : SuppressFrom;
+                    Vector3 away = MyPos - from;
+                    away.Y = 0f;
                     CoverUntil = 0f;
+                    if (away.LengthSquared() > 0.01f)
+                        wish = ChooseDirection(Vector3.Normalize(away), 1.8f);
                 }
             }
             else if (survivor)
@@ -2203,14 +2316,14 @@ public static class Bot
                         if (hasThreat)
                         {
                             float ty = MathF.Atan2(threat.X - MyPos.X, threat.Z - MyPos.Z) * Rad2Deg;
-                            if (!hasVisible) Yaw = MoveAngle(Yaw, ty, 150f * dt);
+                            if (!hasVisible) Yaw = MoveAngle(Yaw, ty, AiStep(150f, dt));
                         }
                         else if (now >= NextScanAt)
                         {
                             NextScanAt = now + 2.4f + (float)Rng.NextDouble() * 2.8f;
                             ScanYaw = Yaw + ((float)Rng.NextDouble() - 0.5f) * 110f;
                         }
-                        if (!hasVisible && !hasThreat) Yaw = MoveAngle(Yaw, ScanYaw, 55f * dt);
+                        if (!hasVisible && !hasThreat) Yaw = MoveAngle(Yaw, ScanYaw, AiStep(55f, dt));
 
                         // Shift to another point inside the spot now and then
                         // instead of standing frozen for the whole round.
@@ -2420,8 +2533,17 @@ public static class Bot
                 {
                     if (now >= NextStrafeAt)
                     {
-                        NextStrafeAt = now + 1.2f + (float)Rng.NextDouble() * 1.6f;
-                        if (Rng.NextDouble() < 0.5) StrafeDir = -StrafeDir;
+                        NextStrafeAt = now + BotTune.StrafeMin + (float)Rng.NextDouble() * BotTune.StrafeJitter;
+                        if (Rng.NextDouble() < BotTune.StrafeFlip) StrafeDir = -StrafeDir;
+                    }
+
+                    // A3: humans do not only shuffle sideways. Every few
+                    // seconds the bot commits to a short push in, so the fight
+                    // moves instead of two bots orbiting one spot.
+                    if (now >= NextPushAt)
+                    {
+                        NextPushAt = now + BotTune.PushEveryMin + (float)Rng.NextDouble() * BotTune.PushEveryJitter;
+                        PushUntil = now + BotTune.PushMin + (float)Rng.NextDouble() * BotTune.PushJitter;
                     }
 
                     Vector3 to = visiblePos - MyPos;
@@ -2429,6 +2551,8 @@ public static class Bot
                     to = to.LengthSquared() > 0.0001f ? Vector3.Normalize(to) : new Vector3(0f, 0f, 1f);
                     Vector3 side = new Vector3(-to.Z, 0f, to.X) * StrafeDir;
                     if (visibleDist < 7f) wish = -to * 0.6f + side * 0.8f;
+                    else if (lowHp) wish = -to * BotTune.KiteBack + side * BotTune.KiteSide;
+                    else if (now < PushUntil && visibleDist > 4.5f) wish = to * 0.75f + side * 0.45f;
                     else wish = side * 0.8f + to * 0.2f;
                     wish = ChooseDirection(wish, 2.2f);
                     sprint = true;
@@ -2544,11 +2668,16 @@ public static class Bot
                 bool faceTarget = (zombie && hasVisible && threatDist < 3.6f) ||
                                   (survivor && hasVisible) ||
                                   (tdm && hasVisible);
-                if (!faceTarget && !soundAiming)
+                // A burst that is finishing on the last seen point owns the
+                // aim; do not let the walk direction pull it away.
+                bool finishing = tdm && !hasVisible && LastAimValid &&
+                                 now < FireUntil &&
+                                 now - LastTargetSeenAt < BotTune.FireMemory;
+                if (!faceTarget && !soundAiming && !finishing)
                 {
                     float moveYaw = MathF.Atan2(wish.X, wish.Z) * Rad2Deg;
                     float turn = zombie ? 300f : tdm ? 250f : 240f;
-                    Yaw = MoveAngle(Yaw, moveYaw, turn * dt);
+                    Yaw = MoveAngle(Yaw, moveYaw, AiStep(turn, dt));
                 }
             }
 
@@ -2559,7 +2688,7 @@ public static class Bot
                 float ty = MathF.Atan2(SoundAim.X - MyPos.X, SoundAim.Z - MyPos.Z) * Rad2Deg;
                 float tp = -MathF.Atan2(SoundAim.Y - (MyPos.Y + 1.62f),
                                         MathF.Max(0.05f, HorizontalDist(SoundAim, MyPos))) * Rad2Deg;
-                Yaw = MoveAngle(Yaw, ty, 300f * dt);
+                Yaw = MoveAngle(Yaw, ty, AiStep(300f, dt));
                 Pitch = MoveValue(Pitch, tp, 220f * dt);
             }
 
@@ -2568,10 +2697,10 @@ public static class Bot
                 if (hasVisible)
                 {
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
-                    Yaw = MoveAngle(Yaw, targetYaw, 420f * dt);
+                    Yaw = MoveAngle(Yaw, targetYaw, AiStep(420f, dt));
                     Pitch = MoveValue(Pitch, visiblePitch, 340f * dt);
                     float err = MathF.Abs(AngleDelta(Yaw, targetYaw)) + MathF.Abs(Pitch - visiblePitch);
-                    fireNow = UpdateBurst(now, err, 9f + (1f - AimSkill) * 6f, ReactionTime + 0.1f);
+                    fireNow = UpdateBurst(now, err, 9f + (1f - AimSkill) * 6f, 0.1f);
                 }
                 else if (!hasThreat)
                 {
@@ -2585,7 +2714,7 @@ public static class Bot
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
                     if (threatDist < 4.2f)
                     {
-                        Yaw = MoveAngle(Yaw, targetYaw, 460f * dt);
+                        Yaw = MoveAngle(Yaw, targetYaw, AiStep(460f, dt));
                         Pitch = MoveValue(Pitch, visiblePitch, 380f * dt);
                     }
                     float angle = MathF.Abs(AngleDelta(Yaw, targetYaw));
@@ -2597,54 +2726,33 @@ public static class Bot
                     fireNow = false;
                 }
             }
-            else if (hasVisible)
-            {
-                // Human-like tracking: a normal turn speed, a first-shot
-                // error that decays, and a cone that tightens with skill.
-                float decay = now < AimErrorUntil
-                    ? MathF.Max(0f, (AimErrorUntil - now) / 0.8f)
-                    : 0f;
-                float aimYaw = visibleYaw + AimJitterYaw + AimErrorYaw * decay;
-                float aimPitch = visiblePitch + AimJitterPitch + AimErrorPitch * decay;
-                float turnRate = 380f + AimSkill * 220f;
-                Yaw = MoveAngle(Yaw, aimYaw, turnRate * dt);
-                Pitch = MoveValue(Pitch, aimPitch, (300f + AimSkill * 150f) * dt);
-                float err = MathF.Abs(AngleDelta(Yaw, aimYaw)) + MathF.Abs(Pitch - aimPitch);
-                float threshold = 2.5f + MathF.Min(6f, visibleDist * 0.12f) +
-                                  (1f - AimSkill) * 4f;
-                fireNow = UpdateBurst(now, err, threshold, ReactionTime);
-            }
             else if (tdm)
             {
-                // Nobody stands perfectly still staring at one pixel. Idle
-                // bots scan slowly, and their pitch settles back to level.
-                if (wish.LengthSquared() < 0.01f)
+                // A2: TDM aiming and the trigger live in UpdateCombat and run
+                // on every 30 Hz input tick. The planner only keeps the idle
+                // scan and lets the pitch settle.
+                if (!hasVisible && wish.LengthSquared() < 0.01f)
                 {
                     if (now >= NextScanAt)
                     {
                         NextScanAt = now + 2.2f + (float)Rng.NextDouble() * 3.2f;
                         ScanYaw = Yaw + ((float)Rng.NextDouble() - 0.5f) * 130f;
                     }
-                    Yaw = MoveAngle(Yaw, ScanYaw, 45f * dt);
+                    Yaw = MoveAngle(Yaw, ScanYaw, AiStep(45f, dt));
                 }
-                Pitch = MoveValue(Pitch, 0f, 55f * dt);
+                if (!hasVisible) Pitch = MoveValue(Pitch, 0f, 55f * dt);
             }
 
-            // Reloading or breaking line of sight: no shooting.
-            if (MyReloading || covering || suppressHold) fireNow = false;
+            // Reloading is the only hard gate now. Cover and suppression no
+            // longer silence a bot that can see its target (the server rejects
+            // shots during reload anyway).
+            if (MyReloading || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
 
-            // Perceived reaction: time from first sight of a new enemy to the
-            // first shot. This is what the player actually feels, including
-            // aim settling and the AI tick granularity.
-            if (hasVisible && fireNow && !ShotLogged && now >= AcquiredAt)
-            {
-                ShotLogged = true;
-                double ms = (now - AcquiredAt) * 1000.0;
-                ReactMs += ms;
-                ReactCount++;
-                if (ReactCount % 50 == 1)
-                    Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2}");
-            }
+            // Perceived reaction: time from the first frame the enemy was
+            // visible to the first shot. For TDM this is logged inside the
+            // 30 Hz combat tick; survivor keeps its slow tick.
+            if (Mode == 7)
+                LogReaction(now, hasVisible, fireNow, visibleYaw, visibleDist);
 
             // Climb links: pitch at the landing node and let the free-fly
             // volume carry us. Shooting while flying is not human-like, so
@@ -2654,23 +2762,26 @@ public static class Bot
                 Vector3 cto = PathClimbTarget - MyPos;
                 float chd = MathF.Sqrt(cto.X * cto.X + cto.Z * cto.Z);
                 float cyaw = chd > 0.08f ? MathF.Atan2(cto.X, cto.Z) * Rad2Deg : Yaw;
-                Yaw = MoveAngle(Yaw, cyaw, 240f * dt);
+                Yaw = MoveAngle(Yaw, cyaw, AiStep(240f, dt));
                 Pitch = MoveValue(Pitch, PathClimbPitch, 170f * dt);
                 fireNow = false;
             }
 
             // Humans do not change movement direction every server tick.
+            // A3: but while shooting the direction has to follow the enemy,
+            // otherwise a strafe holds a stale vector for 0.19 s and the bot
+            // walks into the wall it was avoiding.
             if (now >= NextDecisionAt)
             {
-                NextDecisionAt = now + 0.09f + (float)Rng.NextDouble() * 0.10f;
+                NextDecisionAt = now + (hasVisible
+                    ? BotTune.CombatDecide
+                    : 0.09f + (float)Rng.NextDouble() * 0.10f);
                 HeldWish = wish;
             }
             wish = HeldWish;
 
             if (suppressHold)
             {
-                wish = Vector3.Zero;
-                HeldWish = Vector3.Zero;
                 jumpNow = false;
                 sprint = false;
             }
@@ -2870,7 +2981,9 @@ public static class Bot
             WasClimbing = PathClimbing;
 
             OutWish = wish;
-            OutFire = fireNow;
+            SuppressHoldActive = suppressHold;
+            // A2: in TDM the trigger belongs to the 30 Hz combat tick.
+            if (Mode == 7) OutFire = fireNow;
             if (jumpNow || JumpQueued)
             {
                 OutJump = true;
@@ -2881,9 +2994,65 @@ public static class Bot
         /// <summary>Sends the cached control state at 30 Hz. Pathfinding and
         /// target scanning run on a slower clock, so a heavy AI tick cannot
         /// starve the server's AFK check.</summary>
+        /// <summary>A0: samples the cached control state at the 30 Hz input
+        /// rate. Never changes behaviour, only counts.</summary>
+        private void DiagTick(float now)
+        {
+            if (DiagAt < 0f)
+            {
+                DiagAt = now;
+                DiagPrevYaw = Yaw;
+                DiagHasPrevYaw = true;
+                return;
+            }
+
+            float d = now - DiagAt;
+            DiagAt = now;
+            // A reconnect or a stalled thread is not a measurement.
+            if (d <= 0f || d > 0.5f)
+            {
+                DiagPrevYaw = Yaw;
+                DiagHasPrevYaw = true;
+                DiagSilenceStart = -1f;
+                return;
+            }
+
+            if (DiagHasPrevYaw)
+            {
+                float step = MathF.Abs(AngleDelta(DiagPrevYaw, Yaw));
+                if (step > DiagMaxYaw) DiagMaxYaw = step;
+            }
+            DiagPrevYaw = Yaw;
+            DiagHasPrevYaw = true;
+
+            if (!HasVisibleTarget)
+            {
+                DiagSilenceStart = -1f;
+                return;
+            }
+
+            DiagVisibleTime += d;
+            if (OutWish.LengthSquared() < 0.0025f) DiagZeroTime += d;
+            if (OutFire)
+            {
+                DiagFireTime += d;
+                if (DiagSilenceStart >= 0f)
+                {
+                    float silence = now - DiagSilenceStart;
+                    if (silence > DiagMaxSilence) DiagMaxSilence = silence;
+                    DiagSilenceStart = -1f;
+                }
+            }
+            else if (DiagSilenceStart < 0f)
+            {
+                DiagSilenceStart = now;
+            }
+        }
+
         private void SendInput(float now)
         {
             if (Peer == null || !Joined) return;
+            if (Diag) DiagTick(now);
 
             bool jump = OutJump;
             OutJump = false;
@@ -2921,16 +3090,28 @@ public static class Bot
             Peer.Send(w, DeliveryMethod.Unreliable);
         }
 
-        private bool UpdateBurst(float now, float err, float threshold, float reaction)
+        private bool UpdateBurst(float now, float err, float cone, float extraReaction = 0f)
         {
-            bool ready = CanFire && now >= TargetSeenAt + reaction && err < threshold;
+            // A burst already in progress breaks only when the aim leaves a
+            // much wider cone: jitter and the decaying first-shot error used
+            // to cut the trigger every 0.3 s.
+            float limit = Firing ? cone * BotTune.BurstBreakMul : cone;
+            // A2: ReactionAt is stamped on the first frame the enemy was
+            // visible, not on the 10 Hz planner tick. Survivor keeps its own
+            // extra delay.
+            bool ready = CanFire && now >= ReactionAt + extraReaction && err < limit;
             if (ready)
             {
                 if (!Firing && now >= NextBurstAt)
                 {
                     Firing = true;
-                    FireUntil = now + 0.28f + (float)Rng.NextDouble() * 0.40f;
-                    NextBurstAt = FireUntil + 0.30f + (float)Rng.NextDouble() * 0.55f;
+                    FireUntil = now + BotTune.BurstMin +
+                                (float)Rng.NextDouble() * (BotTune.BurstMax - BotTune.BurstMin);
+                    float pause = BotTune.PauseMin +
+                                  (float)Rng.NextDouble() * (BotTune.PauseMax - BotTune.PauseMin);
+                    // A sloppy bot has less trigger discipline, not more.
+                    pause *= BotTune.PauseSkillScale + 0.8f * (1f - AimSkill);
+                    NextBurstAt = FireUntil + pause;
                 }
             }
             else
@@ -2939,6 +3120,183 @@ public static class Bot
             }
             if (Firing && now > FireUntil) Firing = false;
             return Firing;
+        }
+
+        /// <summary>A2: target scan and acquisition. Called from the 30 Hz
+        /// combat tick for TDM and from the 10 Hz AI tick for zombie mode.
+        /// Fills the Visible* cache that the planner reads.</summary>
+        private bool ScanTargets(float now, out int visibleId, out float visibleDist)
+        {
+            visibleId = -1;
+            visibleDist = 0f;
+            VisibleNow.Clear();
+            bool hasVisible = Aim && TryFindTarget(out visibleId, out visibleDist);
+            HasVisibleTarget = hasVisible;
+            VisibleTargetId = hasVisible ? visibleId : -1;
+
+            if (!hasVisible)
+            {
+                VisibleDist = 0f;
+                return false;
+            }
+
+            Vector3 pos = Targets[visibleId].Pos;
+            Vector3 eye = MyPos + new Vector3(0f, 1.62f, 0f);
+            Vector3 delta = pos + new Vector3(0f, 1.15f, 0f) - eye;
+            float horiz = MathF.Sqrt(delta.X * delta.X + delta.Z * delta.Z);
+            VisiblePos = pos;
+            VisibleDist = visibleDist;
+            VisibleYaw = MathF.Atan2(delta.X, delta.Z) * Rad2Deg;
+            VisiblePitch = -MathF.Atan2(delta.Y, MathF.Max(0.01f, horiz)) * Rad2Deg;
+
+            // A gap longer than a couple of raycasting frames means the enemy
+            // really went behind cover and came back. The reaction timer and
+            // the first-shot error start over, otherwise stepping out of a
+            // corner ends in an instant headshot. The error is only a third
+            // of a fresh one and settles faster: the angle was already known.
+            float gap = now - LastTargetSeenAt;
+            if (gap > BotTune.PeekReset)
+            {
+                bool rePeek = HasEngaged;
+                HasEngaged = true;
+                TargetId = visibleId;
+                ReactionAt = now + ReactionTime;
+                AcquiredAt = now;
+                ShotLogged = false;
+                float scale = rePeek ? BotTune.PeekAimScale : 1f;
+                // A4: first-shot error scales with distance instead of a flat
+                // +-4.5 deg. Up close the bot is nearly on target, far away it
+                // has to correct like a human.
+                float errAmp = MathF.Min(BotTune.ErrorMax,
+                                         BotTune.ErrorMin + visibleDist * BotTune.ErrorPerM);
+                AimErrorYaw = ((float)Rng.NextDouble() - 0.5f) * 2f * errAmp * scale;
+                AimErrorPitch = ((float)Rng.NextDouble() - 0.5f) * 1.34f * errAmp * scale;
+                AimErrorStart = now;
+                AimErrorUntil = now + (rePeek
+                    ? BotTune.PeekErrorDur
+                    : 0.55f + (float)Rng.NextDouble() * 0.55f);
+                // A4: a slow breathing sway, unique per bot.
+                BreathFreq = 0.7f + (float)Rng.NextDouble() * 0.6f;
+                BreathPhase = (float)Rng.NextDouble() * 10f;
+            }
+            else if (visibleId != TargetId)
+            {
+                // Switched to another enemy that is already in view: no new
+                // reaction delay, as before.
+                TargetId = visibleId;
+            }
+
+            LastTargetSeenAt = now;
+            LastVisibleAt = now;
+
+            if (now >= NextJitterAt)
+            {
+                NextJitterAt = now + 0.35f + (float)Rng.NextDouble() * 0.4f;
+                float spread = 1.2f + MathF.Min(3.5f, visibleDist * 0.07f);
+                spread *= 1.9f - AimSkill;
+                AimJitterYaw = ((float)Rng.NextDouble() - 0.5f) * spread;
+                AimJitterPitch = ((float)Rng.NextDouble() - 0.5f) * spread * 0.7f;
+            }
+            return true;
+        }
+
+        /// <summary>Logs one reaction sample: first visible frame to first
+        /// shot, which is what a player actually feels.</summary>
+        private void LogReaction(float now, bool hasVisible, bool fireNow,
+                                 float visibleYaw, float visibleDist)
+        {
+            if (!hasVisible || !fireNow || ShotLogged || now < AcquiredAt) return;
+            ShotLogged = true;
+            double ms = (now - AcquiredAt) * 1000.0;
+            // ang0: how far off the true target angle the bot still was on
+            // its first shot. Separates "already looking at it" from a
+            // 90 degree turn-and-shoot.
+            float ang0 = MathF.Abs(AngleDelta(Yaw, visibleYaw));
+            ReactMs += ms;
+            ReactCount++;
+            if (Diag)
+            {
+                DiagReact.Add((float)ms);
+                Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2} ang0={ang0:F1}");
+            }
+            else if (ReactCount % 50 == 1)
+            {
+                Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2} ang0={ang0:F1}");
+            }
+        }
+
+        /// <summary>A2: the fighting half of the AI, on every 30 Hz input
+        /// tick: scan, aim tracking and the trigger. Planning (paths,
+        /// navmesh, cover, suppression, hearing) stays in UpdateAi at
+        /// 10-14 Hz, which is what used to be too expensive.</summary>
+        private void UpdateCombat(float now)
+        {
+            // Zombie and survivor keep their own aim/fire code in UpdateAi.
+            if (Mode == 7) return;
+
+            float dt = LastCombatAt > 0f ? now - LastCombatAt : 1f / 30f;
+            LastCombatAt = now;
+            if (dt <= 0f || dt > 0.2f) dt = 1f / 30f;
+
+            bool hasVisible = ScanTargets(now, out _, out _);
+
+            if (hasVisible)
+            {
+                // Human-like tracking: a normal turn speed, a first-shot
+                // error that decays, and a cone that tightens with skill.
+                // A4: breathing sway plus jitter that grows while moving. A
+                // still bot is accurate, a running one is not, like a player.
+                float moveFrac = MathF.Min(1f, OutWish.Length());
+                float breath = MathF.Sin((now - BreathPhase) * 6.2831853f * BreathFreq) * BotTune.BreathAmp;
+                float jitterGain = 1f + BotTune.JitterMove * moveFrac;
+                float decay = 0f;
+                if (now < AimErrorUntil)
+                {
+                    decay = MathF.Min(1f, (AimErrorUntil - now) / BotTune.AimDecay);
+                    decay *= MathF.Min(1f, (now - AimErrorStart) / BotTune.ErrorRamp);
+                }
+                float aimYaw = VisibleYaw + AimJitterYaw * jitterGain + AimErrorYaw * decay + breath * 0.6f;
+                float aimPitch = VisiblePitch + AimJitterPitch * jitterGain + AimErrorPitch * decay + breath;
+                LastAimYaw = aimYaw;
+                LastAimPitch = aimPitch;
+                LastAimValid = true;
+
+                if (!PathClimbing)
+                {
+                    // A4: fast but never a snap. Both the rate and the step
+                    // are capped, so a late frame cannot swing the muzzle.
+                    float turnRate = 380f + AimSkill * 220f;
+                    Yaw = MoveAngle(Yaw, aimYaw,
+                                    MathF.Min(turnRate * dt, BotTune.MaxYawStep));
+                    Pitch = MoveValue(Pitch, aimPitch,
+                                      MathF.Min((300f + AimSkill * 150f) * dt, BotTune.MaxYawStep * 0.6f));
+                }
+
+                float err = MathF.Abs(AngleDelta(Yaw, aimYaw)) + MathF.Abs(Pitch - aimPitch);
+                float cone = MathF.Min(BotTune.FireConeMax,
+                                       BotTune.FireConeBase + VisibleDist * BotTune.FireConePerM);
+                bool fire = UpdateBurst(now, err, cone);
+                if (MyReloading || PathClimbing) fire = false;
+                OutFire = fire;
+                LogReaction(now, true, fire, VisibleYaw, VisibleDist);
+            }
+            else
+            {
+                // One missing frame must not shred the burst: keep pressing
+                // the trigger on the last visible point for FireMemory. The
+                // burst state itself is dropped after FireLost.
+                if (now - LastTargetSeenAt > BotTune.FireLost) Firing = false;
+                bool finishing = LastAimValid && now < FireUntil &&
+                                 now - LastTargetSeenAt < BotTune.FireMemory &&
+                                 !MyReloading && !PathClimbing &&
+                                 now >= CoverUntil && !SuppressHoldActive;
+                if (finishing)
+                {
+                    Yaw = MoveAngle(Yaw, LastAimYaw, (380f + AimSkill * 220f) * dt);
+                    Pitch = MoveValue(Pitch, LastAimPitch, (300f + AimSkill * 150f) * dt);
+                }
+                OutFire = finishing;
+            }
         }
 
         private bool IsHighGround()
@@ -3527,7 +3885,21 @@ public static class Bot
                 if (IsMateBlocking(dir, probe)) continue;
                 return dir;
             }
-            return Vector3.Zero;
+
+            // A3: every probe blocked means the bot used to stand still and
+            // stare. Try shorter probes first: a 0.6 m step out of a corner is
+            // usually free even when 1.2 m ahead is a wall.
+            float shortProbe = probe * BotTune.ShortProbeMul;
+            for (int i = 0; i < angles.Length; i++)
+            {
+                Vector3 dir = RotateY(desired, angles[i] * AvoidSide);
+                if (!PathClear(dir, shortProbe)) continue;
+                return dir;
+            }
+
+            // Still nothing: slide sideways, that at least separates the bot
+            // from the wall it is hugging instead of freezing in place.
+            return RotateY(desired, 90f * AvoidSide);
         }
 
         private bool PathClear(Vector3 dir, float probe)
@@ -3573,6 +3945,13 @@ public static class Bot
             if (d > 180f) d -= 360f;
             if (d < -180f) d += 360f;
             return d;
+        }
+
+        // A4: the AI tick runs at 10-14 Hz and its dt can reach 0.35 s, which
+        // used to give a 100 deg jump in one step. Cap every slow tick turn.
+        private static float AiStep(float rate, float dt)
+        {
+            return MathF.Min(rate * dt, BotTune.MaxAiStep);
         }
 
         private static float MoveAngle(float from, float to, float maxStep)
@@ -4093,8 +4472,8 @@ public static class Bot
                 {
                     nextStatus = now + 5f;
                     int connected = 0, joined = 0;
-                    int moved = 0, jumps = 0, stuck = 0, inputs = 0, aiCalls = 0;
-                    double aiMs = 0, reactMs = 0;
+                    int moved = 0, jumps = 0, stuck = 0, inputs = 0, aiCalls = 0, combatCalls = 0;
+                    double aiMs = 0, reactMs = 0, combatMs = 0;
                     long reactCount = 0;
                     float travel = 0f;
                     foreach (BotClient bot in _clients)
@@ -4109,12 +4488,14 @@ public static class Bot
                         inputs += bot.Inputs;
                         aiMs += bot.AiMs;
                         aiCalls += bot.AiCalls;
+                        combatMs += bot.CombatMs;
+                        combatCalls += bot.CombatCalls;
                         reactMs += bot.ReactMs;
                         reactCount += bot.ReactCount;
                     }
                     _connected = connected;
                     _joined = joined;
-                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount}");
+                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount} combat={(combatCalls > 0 ? combatMs / combatCalls : 0):F2}ms");
                 }
 
                 Thread.Sleep(10);
@@ -4138,7 +4519,37 @@ public static class Bot
         {
             _stop = true;
             _thread?.Join(5000);
+            PrintDiag(_clients);
         }
+    }
+
+    /// <summary>A0: one parseable key=value summary per run. Silent when
+    /// Diag is off.</summary>
+    private static void PrintDiag(IEnumerable<BotClient> clients)
+    {
+        if (!Diag) return;
+        int bots = 0;
+        float visible = 0f, fire = 0f, zero = 0f, maxSilence = 0f, maxYaw = 0f;
+        List<float> react = new();
+        foreach (BotClient bot in clients)
+        {
+            bots++;
+            visible += bot.DiagVisibleTime;
+            fire += bot.DiagFireTime;
+            zero += bot.DiagZeroTime;
+            maxSilence = MathF.Max(maxSilence, bot.DiagMaxSilence);
+            maxYaw = MathF.Max(maxYaw, bot.DiagMaxYaw);
+            react.AddRange(bot.DiagReact);
+        }
+        react.Sort();
+        float Pick(float q) => react.Count == 0
+            ? 0f
+            : react[Math.Clamp((int)(q * (react.Count - 1) + 0.5f), 0, react.Count - 1)];
+        Console.WriteLine($"[diag] bots={bots} visible={visible:F1} fire={fire:F1} " +
+                          $"duty={(visible > 0f ? 100f * fire / visible : 0f):F1} " +
+                          $"zero={zero:F1} zeroPct={(visible > 0f ? 100f * zero / visible : 0f):F1} " +
+                          $"maxSilence={maxSilence:F2} maxYaw={maxYaw:F1} " +
+                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0}");
     }
 
     public static int Run(string[] args)
@@ -4184,6 +4595,7 @@ public static class Bot
                 case "--max": maxTarget = int.Parse(args[++i]); break;
                 case "--rooms": autoRooms = int.Parse(args[++i]); break;
                 case "--prefix": prefix = args[++i]; break;
+                case "--diag": Diag = true; break;
             }
         }
 
@@ -4265,6 +4677,7 @@ public static class Bot
             bot.Net.DisconnectAll();
             bot.Net.Stop();
         }
+        PrintDiag(clients);
         Console.WriteLine("bot done");
         return 0;
     }
