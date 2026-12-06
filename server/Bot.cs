@@ -202,6 +202,28 @@ public static class Bot
         public float MyMaxHealth = 100f;
         public bool MyReloading;
         public bool MyGrounded;
+        public bool MyAlive = true;
+
+        // Оружие по CWeaponQuery/SWeaponState (5 Гц). Бот остаётся обычным
+        // клиентом: патроны и таймер перезарядки приходят пакетом, а не из
+        // объектов Room.
+        public int WpnSlot = 2;
+        public int WpnMag;
+        public int WpnReserve;
+        public int WpnMagMax = 1;
+        public bool WpnReloading;
+        public int WpnReloadEndMs;
+        public int WpnWeaponId;
+        public bool WpnStateValid;
+        public float NextWeaponQueryAt;
+        public float LastWeaponSwitchAt = -100f;
+        public bool ReloadRequested;
+        public float ReloadRequestedAt;
+        public float NextReloadAt;
+        public bool WantPrimary;
+        public int Reloads;
+        public int DrySwitches;
+        public int CoverReloads;
 
         // Gunshot hearing. The server already broadcasts EShot to everyone,
         // so no protocol change is needed.
@@ -585,6 +607,7 @@ public static class Bot
                                 MyHealth = health;
                                 MyReloading = (flags & 16) != 0;
                                 MyGrounded = (flags & 4) != 0;
+                                MyAlive = (flags & 1) != 0;
                             }
                             Targets[id] = (pos, team, (flags & 1) != 0);
                             if (i < 4)
@@ -713,6 +736,9 @@ public static class Bot
                                 CampSet = false;
                                 CampRank = -1;
                                 MyReloading = false;
+                                MyAlive = false;
+                                ReloadRequested = false;
+                                WpnStateValid = false;
                                 KillerId = killer;
                                 DeathPos = deathPos;
                                 KilledAt = ClockNow;
@@ -736,7 +762,18 @@ public static class Bot
                                 MyHealth = health;
                                 MyMaxHealth = MathF.Max(1f, maxHealth);
                                 MyReloading = false;
+                                MyAlive = true;
                                 MyGrounded = false;
+                                // Респавн выдаёт полный лоадаут и слот 2:
+                                // возвращаемся на основное оружие.
+                                WeaponSlot = Zombie ? 0 : 2;
+                                WeaponId = Zombie ? 17 : 12;
+                                WeaponSkinId = 0;
+                                WantPrimary = !Zombie;
+                                ReloadRequested = false;
+                                WpnStateValid = false;
+                                NextWeaponQueryAt = 0f;
+                                LastWeaponSwitchAt = -100f;
                                 HasSound = false;
                                 SoundAimReady = false;
                                 AimErrorYaw = 0f;
@@ -832,6 +869,29 @@ public static class Bot
                             reader.GetByte();
                             reader.GetString();
                         }
+                        break;
+                    }
+                    case Protocol.SWeaponState:
+                    {
+                        int slot = reader.GetByte();
+                        int mag = reader.GetUShort();
+                        int reserve = reader.GetUShort();
+                        int magMax = reader.GetUShort();
+                        bool reloading = reader.GetByte() != 0;
+                        int reloadEndMs = reader.GetUShort();
+                        int weaponId = reader.GetUShort();
+                        WpnSlot = slot;
+                        WpnMag = mag;
+                        WpnReserve = reserve;
+                        WpnMagMax = Math.Max(1, magMax);
+                        WpnReloading = reloading;
+                        WpnReloadEndMs = reloadEndMs;
+                        WpnWeaponId = weaponId;
+                        WpnStateValid = true;
+                        // Локальные поля держим в согласии с сервером: смена
+                        // могла быть отклонена кулдауном или зомби-режимом.
+                        WeaponSlot = slot;
+                        if (weaponId > 0) WeaponId = weaponId;
                         break;
                     }
                     case Protocol.SCorrect:
@@ -2036,7 +2096,102 @@ public static class Bot
                 AiCalls++;
             }
 
+            // Оружие: опрос состояния, проактивная перезарядка и переход на
+            // пистолет/нож. Кнопка Reload попадает в тот же CInput ниже.
+            UpdateWeapon(now);
+
             SendInput(now);
+        }
+
+        /// <summary>
+        /// Честный сетевой цикл оружия: раз в 0.2 с (5 Гц) спрашиваем сервер
+        /// CWeaponQuery, по SWeaponState кэшируем mag/reserve/таймер. Сами
+        /// решаем только когда перезарядиться и на какой слот перейти; все
+        /// лимиты (кулдаун смены, скорость перезарядки) остаются на сервере.
+        /// </summary>
+        private void UpdateWeapon(float now)
+        {
+            if (Peer == null || !Joined) return;
+
+            if (now >= NextWeaponQueryAt)
+            {
+                NextWeaponQueryAt = now + 0.2f;
+                NetDataWriter q = new();
+                q.Put(Protocol.CWeaponQuery);
+                Peer.Send(q, DeliveryMethod.Unreliable);
+            }
+
+            if (!WpnStateValid || !MyAlive || Zombie)
+            {
+                ReloadRequested = false;
+                return;
+            }
+
+            bool reloading = WpnReloading || MyReloading;
+            if (reloading)
+            {
+                // Перезарядку не прерываем: смена слота на сервере её
+                // отменяет, и прогресс теряется.
+                ReloadRequested = false;
+                return;
+            }
+            if (ReloadRequested && now - ReloadRequestedAt > 0.6f)
+                ReloadRequested = false;
+
+            bool dry = WpnMag <= 0 && WpnReserve <= 0;
+
+            // Патронов нет ни в магазине, ни в запасе: пистолет, потом нож.
+            if (dry && now - LastWeaponSwitchAt >= 0.45f)
+            {
+                int want = WpnSlot == 2 ? 1 : WpnSlot == 1 ? 0 : -1;
+                if (want >= 0)
+                {
+                    WantPrimary = false;
+                    SwitchWeapon(want, now);
+                    DrySwitches++;
+                    return;
+                }
+            }
+
+            // Основное снова доступно (респавн): возвращаемся на слот 2.
+            if (WantPrimary && WpnSlot != 2 && now - LastWeaponSwitchAt >= 0.45f)
+            {
+                SwitchWeapon(2, now);
+                return;
+            }
+
+            // Проактивная перезарядка: не стреляем и магазин ниже 35%.
+            int magMax = Math.Max(1, WpnMagMax);
+            if (!OutFire && !Firing && WpnReserve > 0 &&
+                WpnMag * 100 < magMax * 35 &&
+                !ReloadRequested && now >= NextReloadAt)
+            {
+                ReloadRequested = true;
+                ReloadRequestedAt = now;
+                NextReloadAt = now + 0.8f;
+                Reloads++;
+            }
+        }
+
+        /// <summary>Смена слота тем же CSelectWeapon, что и раньше.</summary>
+        private void SwitchWeapon(int slot, float now)
+        {
+            if (Peer == null || !Joined || Zombie) return;
+            int id = slot == 0 ? 17 : slot == 1 ? 1 : 12;
+            WeaponSlot = slot;
+            WeaponId = id;
+            WeaponSkinId = 0;
+            LastWeaponSwitchAt = now;
+            WpnStateValid = false;
+            NextWeaponQueryAt = 0f; // сразу уточняем патроны нового слота
+            ReloadRequested = false;
+            NetDataWriter w = new();
+            w.Put(Protocol.CSelectWeapon);
+            w.Put((byte)slot);
+            w.Put((ushort)id);
+            w.Put((ushort)0);
+            Peer.Send(w, DeliveryMethod.ReliableOrdered);
+            Console.WriteLine($"[{Name}] weapon slot={slot} id={id} dry={DrySwitches}");
         }
 
         private void SendWeapon()
@@ -2149,19 +2304,27 @@ public static class Bot
 
             bool covering = now < CoverUntil;
             bool lowHp = MyHealth < MyMaxHealth * BotTune.CoverHpFrac;
+            bool reloadGate = MyReloading || WpnReloading;
             // Cover only while nobody is in sight or while reloading: running
             // behind a wall with a visible enemy just made the bots silent.
+            // Перезарядка — повод реально уйти за стену, а не стоять с пустым
+            // магазином на линии огня.
             if (!PathClimbing && !covering && now >= NextCoverAt &&
-                (MyReloading || (lowHp && !hasVisible)) &&
+                (reloadGate || (lowHp && !hasVisible)) &&
                 (hasVisible || (HasSound && now - SoundAt < 4f)))
             {
                 NextCoverAt = now + 2.5f;
                 Vector3 threatPos = hasVisible ? visiblePos : SoundPos;
                 if (TrySetCoverPath(now, threatPos))
                 {
-                    CoverUntil = now + 2.4f;
+                    // Держим укрытие до конца перезарядки, затем возвращаемся.
+                    float coverFor = reloadGate
+                        ? MathF.Max(2.4f, WpnReloadEndMs / 1000f + 0.4f)
+                        : 2.4f;
+                    CoverUntil = now + coverFor;
                     covering = true;
-                    Console.WriteLine($"[{Name}] cover reload={MyReloading} hp={MyHealth:F0}");
+                    if (reloadGate) CoverReloads++;
+                    Console.WriteLine($"[{Name}] cover reload={reloadGate} hp={MyHealth:F0}");
                 }
             }
 
@@ -2745,7 +2908,7 @@ public static class Bot
             // Reloading is the only hard gate now. Cover and suppression no
             // longer silence a bot that can see its target (the server rejects
             // shots during reload anyway).
-            if (MyReloading || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
+            if (reloadGate || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
 
             // Perceived reaction: time from the first frame the enemy was
             // visible to the first shot. For TDM this is logged inside the
@@ -3074,7 +3237,9 @@ public static class Bot
             float mz = Vector3.Dot(OutWish, forward);
 
             byte buttons = 0;
-            if (OutFire) buttons |= Protocol.BtnFire;
+            bool reloading = MyReloading || (WpnStateValid && WpnReloading);
+            if (OutFire && !ReloadRequested && !reloading) buttons |= Protocol.BtnFire;
+            if (ReloadRequested) buttons |= Protocol.BtnReload;
             if (jump) buttons |= Protocol.BtnJump;
 
             Seq++;
@@ -3276,7 +3441,7 @@ public static class Bot
                 float cone = MathF.Min(BotTune.FireConeMax,
                                        BotTune.FireConeBase + VisibleDist * BotTune.FireConePerM);
                 bool fire = UpdateBurst(now, err, cone);
-                if (MyReloading || PathClimbing) fire = false;
+                if (MyReloading || WpnReloading || PathClimbing) fire = false;
                 OutFire = fire;
                 LogReaction(now, true, fire, VisibleYaw, VisibleDist);
             }
@@ -3288,7 +3453,7 @@ public static class Bot
                 if (now - LastTargetSeenAt > BotTune.FireLost) Firing = false;
                 bool finishing = LastAimValid && now < FireUntil &&
                                  now - LastTargetSeenAt < BotTune.FireMemory &&
-                                 !MyReloading && !PathClimbing &&
+                                 !MyReloading && !WpnReloading && !PathClimbing &&
                                  now >= CoverUntil && !SuppressHoldActive;
                 if (finishing)
                 {
@@ -4548,6 +4713,7 @@ public static class Bot
                     nextStatus = now + 5f;
                     int connected = 0, joined = 0;
                     int moved = 0, jumps = 0, stuck = 0, inputs = 0, aiCalls = 0, combatCalls = 0;
+                    int reloads = 0, drySwitches = 0, coverReloads = 0;
                     double aiMs = 0, reactMs = 0, combatMs = 0;
                     long reactCount = 0;
                     float travel = 0f;
@@ -4565,12 +4731,15 @@ public static class Bot
                         aiCalls += bot.AiCalls;
                         combatMs += bot.CombatMs;
                         combatCalls += bot.CombatCalls;
+                        reloads += bot.Reloads;
+                        drySwitches += bot.DrySwitches;
+                        coverReloads += bot.CoverReloads;
                         reactMs += bot.ReactMs;
                         reactCount += bot.ReactCount;
                     }
                     _connected = connected;
                     _joined = joined;
-                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount} combat={(combatCalls > 0 ? combatMs / combatCalls : 0):F2}ms");
+                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount} reloads={reloads} drySwitches={drySwitches} coverReloads={coverReloads} combat={(combatCalls > 0 ? combatMs / combatCalls : 0):F2}ms");
                 }
 
                 Thread.Sleep(10);
@@ -4605,6 +4774,7 @@ public static class Bot
         if (!Diag) return;
         int bots = 0;
         float visible = 0f, fire = 0f, zero = 0f, maxSilence = 0f, maxYaw = 0f;
+        int reloads = 0, drySwitches = 0, coverReloads = 0;
         List<float> react = new();
         foreach (BotClient bot in clients)
         {
@@ -4614,6 +4784,9 @@ public static class Bot
             zero += bot.DiagZeroTime;
             maxSilence = MathF.Max(maxSilence, bot.DiagMaxSilence);
             maxYaw = MathF.Max(maxYaw, bot.DiagMaxYaw);
+            reloads += bot.Reloads;
+            drySwitches += bot.DrySwitches;
+            coverReloads += bot.CoverReloads;
             react.AddRange(bot.DiagReact);
         }
         react.Sort();
@@ -4624,7 +4797,8 @@ public static class Bot
                           $"duty={(visible > 0f ? 100f * fire / visible : 0f):F1} " +
                           $"zero={zero:F1} zeroPct={(visible > 0f ? 100f * zero / visible : 0f):F1} " +
                           $"maxSilence={maxSilence:F2} maxYaw={maxYaw:F1} " +
-                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0}");
+                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0} " +
+                          $"reloads={reloads} drySwitches={drySwitches} coverReloads={coverReloads}");
     }
 
     public static int Run(string[] args)

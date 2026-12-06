@@ -218,6 +218,9 @@ public sealed class NetServer
                 case Protocol.CPos:
                     HandlePos(session, reader);
                     break;
+                case Protocol.CWeaponQuery:
+                    HandleWeaponQuery(session, now);
+                    break;
                 case Protocol.CDiag:
                     HandleDiag(session, reader);
                     break;
@@ -489,11 +492,36 @@ public sealed class NetServer
         session.Room.SetInput(session.Player, seq, moveX, moveZ, yaw, pitch, buttons, Now);
     }
 
+    /// <summary>
+    /// CWeaponQuery -> SWeaponState, only to the requester. A bot asks for its
+    /// own ammo instead of reading server objects; the rate limit lives in
+    /// Room.TryWeaponQuery and extra requests are ignored without a reply.
+    /// </summary>
+    private void HandleWeaponQuery(Session session, float now)
+    {
+        if (session.Room == null || session.Player == null) return;
+        if (!session.Room.TryWeaponQuery(session.Player, now, out Room.WeaponState state)) return;
+
+        bool reloading = state.ReloadEnd > now;
+        int reloadEndMs = reloading
+            ? (int)Math.Clamp((state.ReloadEnd - now) * 1000f, 0f, 65535f)
+            : 0;
+
+        NetDataWriter w = new();
+        w.Put(Protocol.SWeaponState);
+        w.Put((byte)Math.Clamp(state.Slot, 0, 2));
+        w.Put((ushort)Math.Clamp(state.Mag, 0, 65535));
+        w.Put((ushort)Math.Clamp(state.Reserve, 0, 65535));
+        w.Put((ushort)Math.Clamp(state.MagMax, 0, 65535));
+        w.Put((byte)(reloading ? 1 : 0));
+        w.Put((ushort)reloadEndMs);
+        w.Put((ushort)Math.Clamp(state.WeaponId, 0, 65535));
+        Send(session, w, DeliveryMethod.ReliableOrdered);
+    }
+
     private void HandleDiag(Session session, NetPacketReader reader)
     {
         string text = reader.GetString();
-        // Diagnostics are only logged: never let a client write pages into the
-        // console or forge extra log lines.
         if (text.Length > 200) text = text[..200];
         text = text.Replace('\n', ' ').Replace('\r', ' ');
         Console.WriteLine($"[diag] {session.AccountId} {text}");

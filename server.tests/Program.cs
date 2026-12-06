@@ -71,6 +71,9 @@ internal static class Program
         Tests.Add(("ammo: N shots spend exactly one round each, cooldown is respected", AmmoShotsSpendExactly));
         Tests.Add(("ammo: empty mag reloads, trigger does nothing and spends nothing mid-reload", AmmoReloadCycle));
         Tests.Add(("weapon: slot spam never creates ammo and never refunds a reload", SlotSpamAndReloadCancel));
+        Tests.Add(("weapon: empty magazine denies the shot and the server starts a reload", EmptyMagDeniesShotAndReloads));
+        Tests.Add(("weapon: query returns the real mag/reserve and is capped at 10/s", WeaponQueryStateAndLimit));
+        Tests.Add(("weapon: after primary mag+reserve are gone the pistol is allowed and keeps its ammo", DrySwitchToPistolKeepsAmmo));
         Tests.Add(("death: no input works while dead, server respawns on its own timer", DeathAndServerRespawn));
         Tests.Add(("anticheat: input/position cannot set hp, team, alive or move a dead body", InputCannotForgeState));
         Tests.Add(("idle: silent session is removed from the room, pinging one is not (--idle-timeout 5)", IdleTimeoutKicksSilentPlayer));
@@ -245,6 +248,117 @@ internal static class Program
         Check.Eq(Room.Weapons[1].Magazine, p.Mag[1], "reload fills the pistol magazine");
         Check.Eq(pistolReserve - Room.Weapons[1].Magazine, p.Reserve[1], "reload spends exactly one magazine of reserve");
         NoGain("after a full reload");
+    }
+
+    // ------------------------------------------------------------ weapon api
+
+    private static void EmptyMagDeniesShotAndReloads()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        int magazine = Room.Weapons[2].Magazine;
+        int reserve = p.Reserve[2];
+
+        // Клиент держит огонь, как это делает бот: 30 выстрелов, потом пусто.
+        a.HoldFire(seconds: magazine * 0.12f, step: 0.12f);
+        Check.Eq(0, p.Mag[2], "magazine is empty after firing every round");
+        Check.Eq(0f, p.ReloadEnd[2], "no reload before the trigger is pulled on an empty mag");
+
+        float nextFire = p.NextFire[2];
+        a.HoldFire(seconds: 0.12f, step: 0.12f); // выстрел в пустой магазин
+
+        Check.Eq(0, p.Mag[2], "empty magazine: the shot is denied, no round appears");
+        Check.Eq(reserve, p.Reserve[2], "empty magazine: the reserve is untouched");
+        Check.Eq(nextFire, p.NextFire[2], "denied shot does not advance the fire cooldown");
+        Check.True(p.ReloadEnd[2] > a.Now, "the empty trigger starts a server reload");
+
+        Room.WeaponState state = a.Room.GetWeaponState(p);
+        Check.True(state.Reloading, "weapon state reports reloading");
+        Check.True(state.ReloadEnd > a.Now, "weapon state carries a live reload end time");
+        Check.Eq(0, state.Mag, "weapon state mag is the empty magazine");
+        Check.Eq(reserve, state.Reserve, "weapon state reserve is the server reserve");
+    }
+
+    private static void WeaponQueryStateAndLimit()
+    {
+        // Провод: настоящий клиент шлёт CWeaponQuery и получает SWeaponState.
+        Dictionary<string, MapData> maps = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Bust"] = TestMap,
+            ["Others/Bust"] = TestMap,
+            [TestMap.Key] = TestMap
+        };
+        int port = FreeUdpPort();
+        Config config = new() { Port = port, BotsEnabled = false, TickRate = 30, IdleTimeout = 60f };
+        string dir = Path.Combine(TempRoot, "weapon-query");
+        Directory.CreateDirectory(dir);
+        NetServer server = new(config, maps, new Db(Path.Combine(dir, "wq.db")), MapRules.Default);
+        Check.True(server.Start(), "test server listens on 127.0.0.1:" + port);
+        using TestClient client = new(port, server, "weapon-query");
+        try
+        {
+            client.WaitConnected();
+            client.Hello();
+            client.SetName();
+            client.CreateRoom();
+
+            TestClient.WeaponStateReply? reply = client.QueryWeapon();
+            Check.True(reply.HasValue, "server answered CWeaponQuery");
+            TestClient.WeaponStateReply s = reply!.Value;
+            Check.Eq(2, s.Slot, "query returns the held primary slot");
+            Check.Eq(Room.Weapons[2].Magazine, s.Mag, "query returns the real magazine");
+            Check.Eq(Room.Weapons[2].Magazine * 3, s.Reserve, "query returns the real reserve");
+            Check.Eq(Room.Weapons[2].Magazine, s.MagMax, "query returns the magazine size");
+            Check.True(!s.Reloading, "no reload runs at spawn");
+            Check.Eq(0, s.ReloadEndMs, "no reload end time at spawn");
+            Check.Eq(12, s.WeaponId, "query returns the rifle id");
+        }
+        finally
+        {
+            client.Stop();
+            server.Stop();
+        }
+
+        // Лимит на синтетических часах: 11-й запрос за секунду молча теряется.
+        using Arena a = new();
+        int answered = 0;
+        for (int i = 0; i < 10; i++)
+            if (a.Room.TryWeaponQuery(a.P, a.Now, out _)) answered++;
+        Check.Eq(10, answered, "first 10 queries in a second are answered");
+        Check.True(!a.Room.TryWeaponQuery(a.P, a.Now, out _), "11th query in the same second is ignored");
+        a.Step(1.01f);
+        Check.True(a.Room.TryWeaponQuery(a.P, a.Now, out Room.WeaponState state), "the window resets after a second");
+        Check.Eq(Room.Weapons[2].Magazine, state.Mag, "reset window returns the live magazine");
+    }
+
+    private static void DrySwitchToPistolKeepsAmmo()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        // Расстреливаем основное оружие вместе с запасом: 30 + 3x30.
+        int guard = 0;
+        while ((p.Mag[2] > 0 || p.Reserve[2] > 0) && guard++ < 500)
+            a.HoldFire(seconds: 0.2f, step: 0.2f);
+        Check.Eq(0, p.Mag[2], "primary magazine is empty");
+        Check.Eq(0, p.Reserve[2], "primary reserve is empty");
+        Check.True(guard < 500, "the rifle ran dry by real shots, not by a stuck loop");
+
+        int pistolMag = p.Mag[1];
+        int pistolReserve = p.Reserve[1];
+        Check.True(pistolMag > 0, "the pistol still has its spawn magazine");
+
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        Check.Eq(1, p.WeaponSlot, "pistol switch is allowed after the primary is dry");
+        Check.Eq(pistolMag, p.Mag[1], "switch never refills the pistol magazine");
+        Check.Eq(pistolReserve, p.Reserve[1], "switch never refills the pistol reserve");
+        Check.Eq(0, p.Mag[2], "the holstered primary is not refilled either");
+
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        Check.Eq(0, p.WeaponSlot, "knife is the last fallback");
+        Check.Eq(0, p.Mag[2], "primary stays empty while holding the knife");
     }
 
     // ---------------------------------------------------------------- death
@@ -706,6 +820,34 @@ internal sealed class TestClient : IDisposable
         w.Put(Protocol.CPing);
         w.Put(0f);
         Send(w);
+    }
+
+    public readonly record struct WeaponStateReply(int Slot, int Mag, int Reserve, int MagMax,
+        bool Reloading, int ReloadEndMs, int WeaponId);
+
+    /// <summary>CWeaponQuery -> SWeaponState, as the in-process bots do it.</summary>
+    public WeaponStateReply? QueryWeapon(float timeoutSeconds = 3f)
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CWeaponQuery);
+        Send(w);
+
+        float start = Time();
+        while (Time() - start < timeoutSeconds)
+        {
+            Pump();
+            while (_inbox.Count > 0)
+            {
+                NetDataReader r = new(_inbox.Dequeue());
+                if (r.AvailableBytes < 1) continue;
+                byte type = r.GetByte();
+                if (type != Protocol.SWeaponState) continue;
+                return new WeaponStateReply(r.GetByte(), r.GetUShort(), r.GetUShort(), r.GetUShort(),
+                    r.GetByte() != 0, r.GetUShort(), r.GetUShort());
+            }
+            Thread.Sleep(5);
+        }
+        return null;
     }
 
     public void Stop() => _net.Stop();

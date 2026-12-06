@@ -74,6 +74,9 @@ public sealed class Player
     public readonly float[] NextFire = new float[3];
     public readonly float[] ReloadEnd = new float[3];
     public float NextSwitch;
+    // Окно запросов CWeaponQuery: не чаще 10 раз в секунду с игрока.
+    public float WeaponQueryWindow;
+    public int WeaponQueryCount;
     public float NextTeamAt;
     public int Kills;
     public int Deaths;
@@ -1432,15 +1435,39 @@ public sealed class Room
         Broadcast(w.CopyData(), DeliveryMethod.Unreliable);
     }
 
-    /// <summary>Server-side view of a weapon, for in-process bots.</summary>
-    public readonly record struct WeaponState(int Slot, int Mag, int Reserve, int MagMax, bool Reloading);
+    /// <summary>Server-side view of a weapon, for in-process bots and for
+    /// the SWeaponState reply. ReloadEnd is the absolute server time.</summary>
+    public readonly record struct WeaponState(int Slot, int Mag, int Reserve, int MagMax,
+        bool Reloading, float ReloadEnd, int WeaponId);
 
     public WeaponState GetWeaponState(Player p)
     {
         int slot = SlotOf(p);
         int magMax = Math.Max(0, Weapons[slot].Magazine);
         return new WeaponState(slot, Math.Max(0, p.Mag[slot]), Math.Max(0, p.Reserve[slot]), magMax,
-            p.ReloadEnd[slot] > 0f);
+            p.ReloadEnd[slot] > 0f, p.ReloadEnd[slot], p.WeaponId);
+    }
+
+    /// <summary>
+    /// CWeaponQuery gate: at most 10 answers per second per player, the
+    /// rest are dropped silently so a broken client cannot turn a cheap
+    /// query into a packet flood.
+    /// </summary>
+    public bool TryWeaponQuery(Player p, float now, out WeaponState state)
+    {
+        if (now - p.WeaponQueryWindow >= 1f)
+        {
+            p.WeaponQueryWindow = now;
+            p.WeaponQueryCount = 0;
+        }
+        if (p.WeaponQueryCount >= 10)
+        {
+            state = default;
+            return false;
+        }
+        p.WeaponQueryCount++;
+        state = GetWeaponState(p);
+        return true;
     }
 
     public bool TryGetWeaponState(int playerId, out WeaponState state)

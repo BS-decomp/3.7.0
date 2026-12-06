@@ -20,6 +20,9 @@ public static class Protocol
     public const byte CSetName = 13;
     public const byte CPos = 14;
     public const byte CDiag = 15;
+    // Оружие по запросу: старый клиент эти пакеты не знает и просто шлёт
+    // прежний набор, версия протокола не меняется.
+    public const byte CWeaponQuery = 16;
 
     // server -> client
     public const byte SHello = 101;
@@ -38,6 +41,7 @@ public static class Protocol
     public const byte SPlayers = 114;
     public const byte SMapChange = 115;
     public const byte SMatchResult = 116;
+    public const byte SWeaponState = 117;
 
     // event kinds
     public const byte EShot = 1;
