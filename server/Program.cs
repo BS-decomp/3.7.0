@@ -14,6 +14,8 @@ if (args.Length > 0 && args[0] == "--probe")
 
 Config config = Config.Parse(args);
 Room.Verbose = config.Verbose;
+Bot.Diag = config.Diag || Environment.GetEnvironmentVariable("VLAL_BOT_DIAG") == "1";
+if (Bot.Diag) Console.WriteLine("[diag] enabled counters=1");
 Console.WriteLine("VlalStrike.Server protocol=" + Protocol.Version);
 Console.WriteLine("maps dir: " + Path.GetFullPath(config.MapsDir));
 Console.WriteLine("database: " + Path.GetFullPath(config.DbPath));
@@ -72,6 +74,7 @@ while (!stop.IsSet)
     server.Poll();
 
     double now = server.Now;
+    if (config.Seconds > 0f && now >= config.Seconds) stop.Set();
     accumulator += now - last;
     last = now;
     if (accumulator > 0.5) accumulator = 0.5;

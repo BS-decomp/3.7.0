@@ -13,6 +13,10 @@ public static class Bot
     public static long PathCalls;
     public static int PathFails;
 
+    // A0: counters for tuning. Off by default, set by --diag or
+    // VLAL_BOT_DIAG=1. With Diag off very little is paid in the hot path.
+    public static bool Diag;
+
     private sealed class Shared
     {
         public int RoomId;
@@ -119,6 +123,19 @@ public static class Bot
         public bool Firing;
         public float FireUntil;
         public float NextBurstAt;
+
+        // A0 diagnostics: fire/silence while a target is visible, idle wish in
+        // combat, largest yaw step per 30 Hz tick and raw reaction samples.
+        public float DiagAt = -1f;
+        public float DiagVisibleTime;
+        public float DiagFireTime;
+        public float DiagZeroTime;
+        public float DiagMaxSilence;
+        public float DiagSilenceStart = -1f;
+        public float DiagMaxYaw;
+        public float DiagPrevYaw;
+        public bool DiagHasPrevYaw;
+        public readonly List<float> DiagReact = new();
         public float AimJitterYaw;
         public float AimJitterPitch;
         public float NextJitterAt;
@@ -2640,10 +2657,21 @@ public static class Bot
             {
                 ShotLogged = true;
                 double ms = (now - AcquiredAt) * 1000.0;
+                // ang0: how far off the true target angle the bot still was on
+                // its first shot. Separates "already looking at it" from a
+                // 90 degree turn-and-shoot.
+                float ang0 = MathF.Abs(AngleDelta(Yaw, visibleYaw));
                 ReactMs += ms;
                 ReactCount++;
-                if (ReactCount % 50 == 1)
-                    Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2}");
+                if (Diag)
+                {
+                    DiagReact.Add((float)ms);
+                    Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2} ang0={ang0:F1}");
+                }
+                else if (ReactCount % 50 == 1)
+                {
+                    Console.WriteLine($"[react] {Name} {ms:F0}ms dist={visibleDist:F1} skill={AimSkill:F2} ang0={ang0:F1}");
+                }
             }
 
             // Climb links: pitch at the landing node and let the free-fly
@@ -2881,9 +2909,65 @@ public static class Bot
         /// <summary>Sends the cached control state at 30 Hz. Pathfinding and
         /// target scanning run on a slower clock, so a heavy AI tick cannot
         /// starve the server's AFK check.</summary>
+        /// <summary>A0: samples the cached control state at the 30 Hz input
+        /// rate. Never changes behaviour, only counts.</summary>
+        private void DiagTick(float now)
+        {
+            if (DiagAt < 0f)
+            {
+                DiagAt = now;
+                DiagPrevYaw = Yaw;
+                DiagHasPrevYaw = true;
+                return;
+            }
+
+            float d = now - DiagAt;
+            DiagAt = now;
+            // A reconnect or a stalled thread is not a measurement.
+            if (d <= 0f || d > 0.5f)
+            {
+                DiagPrevYaw = Yaw;
+                DiagHasPrevYaw = true;
+                DiagSilenceStart = -1f;
+                return;
+            }
+
+            if (DiagHasPrevYaw)
+            {
+                float step = MathF.Abs(AngleDelta(DiagPrevYaw, Yaw));
+                if (step > DiagMaxYaw) DiagMaxYaw = step;
+            }
+            DiagPrevYaw = Yaw;
+            DiagHasPrevYaw = true;
+
+            if (!HasVisibleTarget)
+            {
+                DiagSilenceStart = -1f;
+                return;
+            }
+
+            DiagVisibleTime += d;
+            if (OutWish.LengthSquared() < 0.0025f) DiagZeroTime += d;
+            if (OutFire)
+            {
+                DiagFireTime += d;
+                if (DiagSilenceStart >= 0f)
+                {
+                    float silence = now - DiagSilenceStart;
+                    if (silence > DiagMaxSilence) DiagMaxSilence = silence;
+                    DiagSilenceStart = -1f;
+                }
+            }
+            else if (DiagSilenceStart < 0f)
+            {
+                DiagSilenceStart = now;
+            }
+        }
+
         private void SendInput(float now)
         {
             if (Peer == null || !Joined) return;
+            if (Diag) DiagTick(now);
 
             bool jump = OutJump;
             OutJump = false;
@@ -4138,7 +4222,37 @@ public static class Bot
         {
             _stop = true;
             _thread?.Join(5000);
+            PrintDiag(_clients);
         }
+    }
+
+    /// <summary>A0: one parseable key=value summary per run. Silent when
+    /// Diag is off.</summary>
+    private static void PrintDiag(IEnumerable<BotClient> clients)
+    {
+        if (!Diag) return;
+        int bots = 0;
+        float visible = 0f, fire = 0f, zero = 0f, maxSilence = 0f, maxYaw = 0f;
+        List<float> react = new();
+        foreach (BotClient bot in clients)
+        {
+            bots++;
+            visible += bot.DiagVisibleTime;
+            fire += bot.DiagFireTime;
+            zero += bot.DiagZeroTime;
+            maxSilence = MathF.Max(maxSilence, bot.DiagMaxSilence);
+            maxYaw = MathF.Max(maxYaw, bot.DiagMaxYaw);
+            react.AddRange(bot.DiagReact);
+        }
+        react.Sort();
+        float Pick(float q) => react.Count == 0
+            ? 0f
+            : react[Math.Clamp((int)(q * (react.Count - 1) + 0.5f), 0, react.Count - 1)];
+        Console.WriteLine($"[diag] bots={bots} visible={visible:F1} fire={fire:F1} " +
+                          $"duty={(visible > 0f ? 100f * fire / visible : 0f):F1} " +
+                          $"zero={zero:F1} zeroPct={(visible > 0f ? 100f * zero / visible : 0f):F1} " +
+                          $"maxSilence={maxSilence:F2} maxYaw={maxYaw:F1} " +
+                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0}");
     }
 
     public static int Run(string[] args)
@@ -4184,6 +4298,7 @@ public static class Bot
                 case "--max": maxTarget = int.Parse(args[++i]); break;
                 case "--rooms": autoRooms = int.Parse(args[++i]); break;
                 case "--prefix": prefix = args[++i]; break;
+                case "--diag": Diag = true; break;
             }
         }
 
@@ -4265,6 +4380,7 @@ public static class Bot
             bot.Net.DisconnectAll();
             bot.Net.Stop();
         }
+        PrintDiag(clients);
         Console.WriteLine("bot done");
         return 0;
     }
