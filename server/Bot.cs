@@ -156,6 +156,8 @@ public static class Bot
         public float NextJitterAt;
         public int StrafeDir = 1;
         public float NextStrafeAt;
+        public float NextPushAt;
+        public float PushUntil;
         public float NextWeaponAt;
         public int WeaponSlot = 2;
         public int WeaponId = 12;
@@ -223,6 +225,11 @@ public static class Bot
         public float AimErrorYaw;
         public float AimErrorPitch;
         public float AimErrorUntil;
+        // A4: ramp the first-shot error in over a few frames and give every
+        // bot its own breathing sway.
+        public float AimErrorStart;
+        public float BreathFreq = 1f;
+        public float BreathPhase;
 
         // A1: last aim point where the enemy was really visible. Lets a burst
         // finish when line of sight blinks for a frame or two.
@@ -339,6 +346,29 @@ public static class Bot
             public const float PeekErrorDur = 0.25f;  // ...and it settles this fast
             public const float VisibleGrace = 0.10f;  // planner trusts the cache this long
             public const float AimDecay = 0.8f;       // first-shot error decay, seconds
+
+            // A3: movement. Shorter fallback probes, faster strafes and a
+            // periodic push so a close fight keeps moving.
+            public const float ShortProbeMul = 0.5f;    // fallback probe share
+            public const float StrafeMin = 0.45f;
+            public const float StrafeJitter = 0.60f;
+            public const float StrafeFlip = 0.75f;
+            public const float PushEveryMin = 3.5f;
+            public const float PushEveryJitter = 3.5f;
+            public const float PushMin = 0.8f;
+            public const float PushJitter = 0.7f;
+            public const float CombatDecide = 0.05f;   // direction refresh in combat
+
+            // A4: aim. Step caps, distance-scaled first-shot error, breathing
+            // and movement jitter so bots are human, not turrets.
+            public const float MaxYawStep = 20f;      // degrees per 30 Hz frame
+            public const float MaxAiStep = 55f;       // degrees per 10 Hz AI tick
+            public const float ErrorMin = 1.2f;       // first-shot error, degrees
+            public const float ErrorMax = 4.2f;
+            public const float ErrorPerM = 0.06f;
+            public const float ErrorRamp = 0.06f;     // seconds to full error
+            public const float BreathAmp = 0.55f;     // degrees
+            public const float JitterMove = 0.6f;     // extra jitter while moving
         }
 
         public BotClient(string name, Shared shared, int accountIndex = 0)
@@ -2286,14 +2316,14 @@ public static class Bot
                         if (hasThreat)
                         {
                             float ty = MathF.Atan2(threat.X - MyPos.X, threat.Z - MyPos.Z) * Rad2Deg;
-                            if (!hasVisible) Yaw = MoveAngle(Yaw, ty, 150f * dt);
+                            if (!hasVisible) Yaw = MoveAngle(Yaw, ty, AiStep(150f, dt));
                         }
                         else if (now >= NextScanAt)
                         {
                             NextScanAt = now + 2.4f + (float)Rng.NextDouble() * 2.8f;
                             ScanYaw = Yaw + ((float)Rng.NextDouble() - 0.5f) * 110f;
                         }
-                        if (!hasVisible && !hasThreat) Yaw = MoveAngle(Yaw, ScanYaw, 55f * dt);
+                        if (!hasVisible && !hasThreat) Yaw = MoveAngle(Yaw, ScanYaw, AiStep(55f, dt));
 
                         // Shift to another point inside the spot now and then
                         // instead of standing frozen for the whole round.
@@ -2503,8 +2533,17 @@ public static class Bot
                 {
                     if (now >= NextStrafeAt)
                     {
-                        NextStrafeAt = now + 1.2f + (float)Rng.NextDouble() * 1.6f;
-                        if (Rng.NextDouble() < 0.5) StrafeDir = -StrafeDir;
+                        NextStrafeAt = now + BotTune.StrafeMin + (float)Rng.NextDouble() * BotTune.StrafeJitter;
+                        if (Rng.NextDouble() < BotTune.StrafeFlip) StrafeDir = -StrafeDir;
+                    }
+
+                    // A3: humans do not only shuffle sideways. Every few
+                    // seconds the bot commits to a short push in, so the fight
+                    // moves instead of two bots orbiting one spot.
+                    if (now >= NextPushAt)
+                    {
+                        NextPushAt = now + BotTune.PushEveryMin + (float)Rng.NextDouble() * BotTune.PushEveryJitter;
+                        PushUntil = now + BotTune.PushMin + (float)Rng.NextDouble() * BotTune.PushJitter;
                     }
 
                     Vector3 to = visiblePos - MyPos;
@@ -2513,6 +2552,7 @@ public static class Bot
                     Vector3 side = new Vector3(-to.Z, 0f, to.X) * StrafeDir;
                     if (visibleDist < 7f) wish = -to * 0.6f + side * 0.8f;
                     else if (lowHp) wish = -to * BotTune.KiteBack + side * BotTune.KiteSide;
+                    else if (now < PushUntil && visibleDist > 4.5f) wish = to * 0.75f + side * 0.45f;
                     else wish = side * 0.8f + to * 0.2f;
                     wish = ChooseDirection(wish, 2.2f);
                     sprint = true;
@@ -2637,7 +2677,7 @@ public static class Bot
                 {
                     float moveYaw = MathF.Atan2(wish.X, wish.Z) * Rad2Deg;
                     float turn = zombie ? 300f : tdm ? 250f : 240f;
-                    Yaw = MoveAngle(Yaw, moveYaw, turn * dt);
+                    Yaw = MoveAngle(Yaw, moveYaw, AiStep(turn, dt));
                 }
             }
 
@@ -2648,7 +2688,7 @@ public static class Bot
                 float ty = MathF.Atan2(SoundAim.X - MyPos.X, SoundAim.Z - MyPos.Z) * Rad2Deg;
                 float tp = -MathF.Atan2(SoundAim.Y - (MyPos.Y + 1.62f),
                                         MathF.Max(0.05f, HorizontalDist(SoundAim, MyPos))) * Rad2Deg;
-                Yaw = MoveAngle(Yaw, ty, 300f * dt);
+                Yaw = MoveAngle(Yaw, ty, AiStep(300f, dt));
                 Pitch = MoveValue(Pitch, tp, 220f * dt);
             }
 
@@ -2657,7 +2697,7 @@ public static class Bot
                 if (hasVisible)
                 {
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
-                    Yaw = MoveAngle(Yaw, targetYaw, 420f * dt);
+                    Yaw = MoveAngle(Yaw, targetYaw, AiStep(420f, dt));
                     Pitch = MoveValue(Pitch, visiblePitch, 340f * dt);
                     float err = MathF.Abs(AngleDelta(Yaw, targetYaw)) + MathF.Abs(Pitch - visiblePitch);
                     fireNow = UpdateBurst(now, err, 9f + (1f - AimSkill) * 6f, 0.1f);
@@ -2674,7 +2714,7 @@ public static class Bot
                     float targetYaw = MathF.Atan2(visiblePos.X - MyPos.X, visiblePos.Z - MyPos.Z) * Rad2Deg;
                     if (threatDist < 4.2f)
                     {
-                        Yaw = MoveAngle(Yaw, targetYaw, 460f * dt);
+                        Yaw = MoveAngle(Yaw, targetYaw, AiStep(460f, dt));
                         Pitch = MoveValue(Pitch, visiblePitch, 380f * dt);
                     }
                     float angle = MathF.Abs(AngleDelta(Yaw, targetYaw));
@@ -2698,7 +2738,7 @@ public static class Bot
                         NextScanAt = now + 2.2f + (float)Rng.NextDouble() * 3.2f;
                         ScanYaw = Yaw + ((float)Rng.NextDouble() - 0.5f) * 130f;
                     }
-                    Yaw = MoveAngle(Yaw, ScanYaw, 45f * dt);
+                    Yaw = MoveAngle(Yaw, ScanYaw, AiStep(45f, dt));
                 }
                 if (!hasVisible) Pitch = MoveValue(Pitch, 0f, 55f * dt);
             }
@@ -2722,15 +2762,20 @@ public static class Bot
                 Vector3 cto = PathClimbTarget - MyPos;
                 float chd = MathF.Sqrt(cto.X * cto.X + cto.Z * cto.Z);
                 float cyaw = chd > 0.08f ? MathF.Atan2(cto.X, cto.Z) * Rad2Deg : Yaw;
-                Yaw = MoveAngle(Yaw, cyaw, 240f * dt);
+                Yaw = MoveAngle(Yaw, cyaw, AiStep(240f, dt));
                 Pitch = MoveValue(Pitch, PathClimbPitch, 170f * dt);
                 fireNow = false;
             }
 
             // Humans do not change movement direction every server tick.
+            // A3: but while shooting the direction has to follow the enemy,
+            // otherwise a strafe holds a stale vector for 0.19 s and the bot
+            // walks into the wall it was avoiding.
             if (now >= NextDecisionAt)
             {
-                NextDecisionAt = now + 0.09f + (float)Rng.NextDouble() * 0.10f;
+                NextDecisionAt = now + (hasVisible
+                    ? BotTune.CombatDecide
+                    : 0.09f + (float)Rng.NextDouble() * 0.10f);
                 HeldWish = wish;
             }
             wish = HeldWish;
@@ -3119,11 +3164,20 @@ public static class Bot
                 AcquiredAt = now;
                 ShotLogged = false;
                 float scale = rePeek ? BotTune.PeekAimScale : 1f;
-                AimErrorYaw = ((float)Rng.NextDouble() - 0.5f) * 9f * scale;
-                AimErrorPitch = ((float)Rng.NextDouble() - 0.5f) * 6f * scale;
+                // A4: first-shot error scales with distance instead of a flat
+                // +-4.5 deg. Up close the bot is nearly on target, far away it
+                // has to correct like a human.
+                float errAmp = MathF.Min(BotTune.ErrorMax,
+                                         BotTune.ErrorMin + visibleDist * BotTune.ErrorPerM);
+                AimErrorYaw = ((float)Rng.NextDouble() - 0.5f) * 2f * errAmp * scale;
+                AimErrorPitch = ((float)Rng.NextDouble() - 0.5f) * 1.34f * errAmp * scale;
+                AimErrorStart = now;
                 AimErrorUntil = now + (rePeek
                     ? BotTune.PeekErrorDur
                     : 0.55f + (float)Rng.NextDouble() * 0.55f);
+                // A4: a slow breathing sway, unique per bot.
+                BreathFreq = 0.7f + (float)Rng.NextDouble() * 0.6f;
+                BreathPhase = (float)Rng.NextDouble() * 10f;
             }
             else if (visibleId != TargetId)
             {
@@ -3190,20 +3244,32 @@ public static class Bot
             {
                 // Human-like tracking: a normal turn speed, a first-shot
                 // error that decays, and a cone that tightens with skill.
-                float decay = now < AimErrorUntil
-                    ? MathF.Max(0f, (AimErrorUntil - now) / BotTune.AimDecay)
-                    : 0f;
-                float aimYaw = VisibleYaw + AimJitterYaw + AimErrorYaw * decay;
-                float aimPitch = VisiblePitch + AimJitterPitch + AimErrorPitch * decay;
+                // A4: breathing sway plus jitter that grows while moving. A
+                // still bot is accurate, a running one is not, like a player.
+                float moveFrac = MathF.Min(1f, OutWish.Length());
+                float breath = MathF.Sin((now - BreathPhase) * 6.2831853f * BreathFreq) * BotTune.BreathAmp;
+                float jitterGain = 1f + BotTune.JitterMove * moveFrac;
+                float decay = 0f;
+                if (now < AimErrorUntil)
+                {
+                    decay = MathF.Min(1f, (AimErrorUntil - now) / BotTune.AimDecay);
+                    decay *= MathF.Min(1f, (now - AimErrorStart) / BotTune.ErrorRamp);
+                }
+                float aimYaw = VisibleYaw + AimJitterYaw * jitterGain + AimErrorYaw * decay + breath * 0.6f;
+                float aimPitch = VisiblePitch + AimJitterPitch * jitterGain + AimErrorPitch * decay + breath;
                 LastAimYaw = aimYaw;
                 LastAimPitch = aimPitch;
                 LastAimValid = true;
 
                 if (!PathClimbing)
                 {
+                    // A4: fast but never a snap. Both the rate and the step
+                    // are capped, so a late frame cannot swing the muzzle.
                     float turnRate = 380f + AimSkill * 220f;
-                    Yaw = MoveAngle(Yaw, aimYaw, turnRate * dt);
-                    Pitch = MoveValue(Pitch, aimPitch, (300f + AimSkill * 150f) * dt);
+                    Yaw = MoveAngle(Yaw, aimYaw,
+                                    MathF.Min(turnRate * dt, BotTune.MaxYawStep));
+                    Pitch = MoveValue(Pitch, aimPitch,
+                                      MathF.Min((300f + AimSkill * 150f) * dt, BotTune.MaxYawStep * 0.6f));
                 }
 
                 float err = MathF.Abs(AngleDelta(Yaw, aimYaw)) + MathF.Abs(Pitch - aimPitch);
@@ -3819,7 +3885,21 @@ public static class Bot
                 if (IsMateBlocking(dir, probe)) continue;
                 return dir;
             }
-            return Vector3.Zero;
+
+            // A3: every probe blocked means the bot used to stand still and
+            // stare. Try shorter probes first: a 0.6 m step out of a corner is
+            // usually free even when 1.2 m ahead is a wall.
+            float shortProbe = probe * BotTune.ShortProbeMul;
+            for (int i = 0; i < angles.Length; i++)
+            {
+                Vector3 dir = RotateY(desired, angles[i] * AvoidSide);
+                if (!PathClear(dir, shortProbe)) continue;
+                return dir;
+            }
+
+            // Still nothing: slide sideways, that at least separates the bot
+            // from the wall it is hugging instead of freezing in place.
+            return RotateY(desired, 90f * AvoidSide);
         }
 
         private bool PathClear(Vector3 dir, float probe)
@@ -3865,6 +3945,13 @@ public static class Bot
             if (d > 180f) d -= 360f;
             if (d < -180f) d += 360f;
             return d;
+        }
+
+        // A4: the AI tick runs at 10-14 Hz and its dt can reach 0.35 s, which
+        // used to give a 100 deg jump in one step. Cap every slow tick turn.
+        private static float AiStep(float rate, float dt)
+        {
+            return MathF.Min(rate * dt, BotTune.MaxAiStep);
         }
 
         private static float MoveAngle(float from, float to, float maxStep)
