@@ -74,6 +74,7 @@ public class Logo : MonoBehaviour
 
 	private void LoadTutorial()
 	{
+		NetClient.Ensure().BeginLocalSession();
 		PhotonNetwork.AddSendMonoMessageTargets(base.gameObject);
 		PhotonNetwork.offlineMode = true;
 		PhotonNetwork.CreateRoom("tutorial");

@@ -148,6 +148,7 @@ public class mPhotonSettings : MonoBehaviour
 	private void OnNetJoined()
 	{
 		NetClient client = NetClient.Instance;
+		client.EndLocalSession();
 		SelectMap = client.RoomMap;
 		Debug.Log("[Net] loading map " + SelectMap + " room=" + client.RoomId);
 		mPopUp.ShowText(Localization.Get("Loading") + "...");
@@ -368,6 +369,10 @@ public class mPhotonSettings : MonoBehaviour
 	public static void OnCreateServer()
 	{
 		ConnectChat = false;
+		if (NetClient.Instance != null)
+		{
+			NetClient.Instance.EndLocalSession();
+		}
 		if (!AccountManager.isConnect)
 		{
 			UIToast.Show(Localization.Get("Connection account"));
@@ -464,6 +469,7 @@ public class mPhotonSettings : MonoBehaviour
 			UIToast.Show(Localization.Get("Connection account"));
 			yield break;
 		}
+		NetClient.Ensure().BeginLocalSession();
 		Debug.Log("[Offline] start scene=" + scene + " connected=" + PhotonNetwork.connected + " offline=" + PhotonNetwork.offlineMode + " room=" + ((PhotonNetwork.room == null) ? "null" : PhotonNetwork.room.name));
 		if (PhotonNetwork.connected || PhotonNetwork.offlineMode)
 		{
@@ -489,6 +495,10 @@ public class mPhotonSettings : MonoBehaviour
 	public static void OnJoinServer(RoomInfo room, string password)
 	{
 		ConnectChat = false;
+		if (NetClient.Instance != null)
+		{
+			NetClient.Instance.EndLocalSession();
+		}
 		if (!AccountManager.isConnect)
 		{
 			UIToast.Show(Localization.Get("Connection account"));
@@ -523,7 +533,7 @@ public class mPhotonSettings : MonoBehaviour
 		{
 			mPopUp.ShowText(Localization.Get("Loading") + "...");
 			LevelManager.LoadLevel(SelectMap);
-			if (NetClient.Instance != null)
+			if (NetClient.Instance != null && !NetClient.Instance.LocalSession && NetClient.Instance.RoomId >= 0)
 			{
 				NetClient.Instance.SpawnLocalPlayer();
 			}
