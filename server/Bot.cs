@@ -209,6 +209,12 @@ public static class Bot
         public float AimErrorPitch;
         public float AimErrorUntil;
 
+        // A1: last aim point where the enemy was really visible. Lets a burst
+        // finish when line of sight blinks for a frame or two.
+        public float LastAimYaw;
+        public float LastAimPitch;
+        public bool LastAimValid;
+
         // Circling / ledge / cover state.
         public float NextPosSampleAt;
         public readonly List<Vector3> RecentPositions = new();
@@ -284,6 +290,31 @@ public static class Bot
         public int BadThreatId = -1;
         public float BadThreatUntil;
         public float NextHuntLogAt;
+
+        // A1 tuning. Every number the fire/suppression/cover changes use lives
+        // here, so a value can be dialled back without touching the logic.
+        private static class BotTune
+        {
+            public const float FireConeBase = 10f;   // fire cone at 0 m, degrees
+            public const float FireConePerM = 0.25f; // widens with distance
+            public const float FireConeMax = 20f;    // cap, degrees
+            public const float BurstBreakMul = 1.6f; // a burst dies only past cone * this
+            public const float BurstMin = 0.45f;
+            public const float BurstMax = 0.95f;
+            public const float PauseMin = 0.06f;
+            public const float PauseMax = 0.20f;
+            public const float PauseSkillScale = 0.6f; // pause *= scale + 0.8 * (1 - skill)
+            public const float FireMemory = 0.25f;     // fire at the last seen point, seconds
+            public const float FireLost = 0.20f;       // drop the burst after this much no-LOS
+            public const float SuppressSelf = 1.1f;    // metres from the chest
+            public const float SuppressExit = 0.9f;    // metres from the next path point
+            public const float SuppressFlankAfter = 1.6f;
+            public const float SuppressStep = 0.85f;   // sideways while held
+            public const float SuppressBack = 0.25f;
+            public const float CoverHpFrac = 0.35f;
+            public const float KiteBack = 0.7f;
+            public const float KiteSide = 0.55f;
+        }
 
         public BotClient(string name, Shared shared, int accountIndex = 0)
         {
@@ -567,7 +598,7 @@ public static class Bot
                                         Vector3 exit = Path[PathIndex] + new Vector3(0f, 1.0f, 0f);
                                         exitDist = DistancePointSegment(exit, shotFrom, shotEnd);
                                     }
-                                    if (selfDist < 1.8f || exitDist < 1.5f)
+                                    if (selfDist < BotTune.SuppressSelf || exitDist < BotTune.SuppressExit)
                                     {
                                         if (ClockNow - SuppressedAt > 1.2f)
                                             SuppressedStartAt = ClockNow;
@@ -1189,7 +1220,7 @@ public static class Bot
                 HasGoal = true;
                 DefenseGoal = false;
                 GoalIsClimb = goal.Y > MyPos.Y + 0.4f;
-                Console.WriteLine($"[suppress] {Name} flank after 10s from=({SuppressFrom.X:F1},{SuppressFrom.Y:F1},{SuppressFrom.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
+                Console.WriteLine($"[suppress] {Name} flank after {BotTune.SuppressFlankAfter:F1}s from=({SuppressFrom.X:F1},{SuppressFrom.Y:F1},{SuppressFrom.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
                 return true;
             }
             return TrySetRoamPath(now, 8f);
@@ -2003,7 +2034,10 @@ public static class Bot
             }
             else
             {
-                Firing = false;
+                // A single missing frame must not shred the burst. The
+                // finish-on-last-seen branch below fires for FireMemory; only
+                // a real loss of the target drops it.
+                if (now - LastTargetSeenAt > BotTune.FireLost) Firing = false;
                 // Keep TargetId as short-term memory: reacquiring the same
                 // enemy within 1.2 s should not look like a brand-new target.
                 // If the enemy just stepped behind cover, go and check that
@@ -2055,8 +2089,11 @@ public static class Bot
             bool jumpNow = false;
 
             bool covering = now < CoverUntil;
+            bool lowHp = MyHealth < MyMaxHealth * BotTune.CoverHpFrac;
+            // Cover only while nobody is in sight or while reloading: running
+            // behind a wall with a visible enemy just made the bots silent.
             if (!PathClimbing && !covering && now >= NextCoverAt &&
-                (MyReloading || MyHealth < MyMaxHealth * 0.35f) &&
+                (MyReloading || (lowHp && !hasVisible)) &&
                 (hasVisible || (HasSound && now - SoundAt < 4f)))
             {
                 NextCoverAt = now + 2.5f;
@@ -2078,11 +2115,11 @@ public static class Bot
                     Suppressed = false;
                     SuppressedStartAt = -100f;
                 }
-                else if (now - SuppressedStartAt > 10f && !PathClimbing)
+                else if (now - SuppressedStartAt > BotTune.SuppressFlankAfter && !PathClimbing)
                 {
-                    // The enemy has held this line for ten seconds: stop
-                    // waiting and take another angle instead of standing
-                    // behind the same wall for the whole round.
+                    // The enemy has held this line for a moment: stop waiting
+                    // and take another angle instead of standing behind the
+                    // same wall for the whole round.
                     Suppressed = false;
                     SuppressedStartAt = -100f;
                     SuppressExitUntil = now + 1.0f;
@@ -2100,7 +2137,17 @@ public static class Bot
 
             if (suppressHold)
             {
-                wish = Vector3.Zero;
+                // No longer a statue: slide sideways off the line the bullets
+                // came from while still facing the threat.
+                Vector3 away = SuppressFrom - MyPos;
+                away.Y = 0f;
+                if (away.LengthSquared() > 0.01f)
+                {
+                    away = Vector3.Normalize(away);
+                    Vector3 side = new Vector3(-away.Z, 0f, away.X) * AvoidSide;
+                    wish = ChooseDirection(side * BotTune.SuppressStep - away * BotTune.SuppressBack, 1.6f);
+                    if (wish.LengthSquared() < 0.0001f) wish = side * 0.8f;
+                }
                 jumpNow = false;
                 sprint = false;
             }
@@ -2126,8 +2173,14 @@ public static class Bot
                 }
                 else
                 {
-                    wish = Vector3.Zero;
+                    // The cover route vanished. Do not freeze: slide away from
+                    // the threat and keep the fight.
+                    Vector3 from = hasVisible ? visiblePos : SuppressFrom;
+                    Vector3 away = MyPos - from;
+                    away.Y = 0f;
                     CoverUntil = 0f;
+                    if (away.LengthSquared() > 0.01f)
+                        wish = ChooseDirection(Vector3.Normalize(away), 1.8f);
                 }
             }
             else if (survivor)
@@ -2446,6 +2499,7 @@ public static class Bot
                     to = to.LengthSquared() > 0.0001f ? Vector3.Normalize(to) : new Vector3(0f, 0f, 1f);
                     Vector3 side = new Vector3(-to.Z, 0f, to.X) * StrafeDir;
                     if (visibleDist < 7f) wish = -to * 0.6f + side * 0.8f;
+                    else if (lowHp) wish = -to * BotTune.KiteBack + side * BotTune.KiteSide;
                     else wish = side * 0.8f + to * 0.2f;
                     wish = ChooseDirection(wish, 2.2f);
                     sprint = true;
@@ -2623,13 +2677,26 @@ public static class Bot
                     : 0f;
                 float aimYaw = visibleYaw + AimJitterYaw + AimErrorYaw * decay;
                 float aimPitch = visiblePitch + AimJitterPitch + AimErrorPitch * decay;
+                LastAimYaw = aimYaw;
+                LastAimPitch = aimPitch;
+                LastAimValid = true;
                 float turnRate = 380f + AimSkill * 220f;
                 Yaw = MoveAngle(Yaw, aimYaw, turnRate * dt);
                 Pitch = MoveValue(Pitch, aimPitch, (300f + AimSkill * 150f) * dt);
                 float err = MathF.Abs(AngleDelta(Yaw, aimYaw)) + MathF.Abs(Pitch - aimPitch);
-                float threshold = 2.5f + MathF.Min(6f, visibleDist * 0.12f) +
-                                  (1f - AimSkill) * 4f;
-                fireNow = UpdateBurst(now, err, threshold, ReactionTime);
+                float cone = MathF.Min(BotTune.FireConeMax,
+                                       BotTune.FireConeBase + visibleDist * BotTune.FireConePerM);
+                fireNow = UpdateBurst(now, err, cone, ReactionTime);
+            }
+            else if (Firing && now < FireUntil && LastAimValid &&
+                     now - LastTargetSeenAt < BotTune.FireMemory)
+            {
+                // Line of sight blinked (a railing, a corner): finish the
+                // burst on the last visible point for a fraction of a second
+                // instead of shredding it on the first missing frame.
+                Yaw = MoveAngle(Yaw, LastAimYaw, (380f + AimSkill * 220f) * dt);
+                Pitch = MoveValue(Pitch, LastAimPitch, (300f + AimSkill * 150f) * dt);
+                fireNow = true;
             }
             else if (tdm)
             {
@@ -2647,8 +2714,10 @@ public static class Bot
                 Pitch = MoveValue(Pitch, 0f, 55f * dt);
             }
 
-            // Reloading or breaking line of sight: no shooting.
-            if (MyReloading || covering || suppressHold) fireNow = false;
+            // Reloading is the only hard gate now. Cover and suppression no
+            // longer silence a bot that can see its target (the server rejects
+            // shots during reload anyway).
+            if (MyReloading || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
 
             // Perceived reaction: time from first sight of a new enemy to the
             // first shot. This is what the player actually feels, including
@@ -2697,8 +2766,6 @@ public static class Bot
 
             if (suppressHold)
             {
-                wish = Vector3.Zero;
-                HeldWish = Vector3.Zero;
                 jumpNow = false;
                 sprint = false;
             }
@@ -3005,16 +3072,25 @@ public static class Bot
             Peer.Send(w, DeliveryMethod.Unreliable);
         }
 
-        private bool UpdateBurst(float now, float err, float threshold, float reaction)
+        private bool UpdateBurst(float now, float err, float cone, float reaction)
         {
-            bool ready = CanFire && now >= TargetSeenAt + reaction && err < threshold;
+            // A burst already in progress breaks only when the aim leaves a
+            // much wider cone: jitter and the decaying first-shot error used
+            // to cut the trigger every 0.3 s.
+            float limit = Firing ? cone * BotTune.BurstBreakMul : cone;
+            bool ready = CanFire && now >= TargetSeenAt + reaction && err < limit;
             if (ready)
             {
                 if (!Firing && now >= NextBurstAt)
                 {
                     Firing = true;
-                    FireUntil = now + 0.28f + (float)Rng.NextDouble() * 0.40f;
-                    NextBurstAt = FireUntil + 0.30f + (float)Rng.NextDouble() * 0.55f;
+                    FireUntil = now + BotTune.BurstMin +
+                                (float)Rng.NextDouble() * (BotTune.BurstMax - BotTune.BurstMin);
+                    float pause = BotTune.PauseMin +
+                                  (float)Rng.NextDouble() * (BotTune.PauseMax - BotTune.PauseMin);
+                    // A sloppy bot has less trigger discipline, not more.
+                    pause *= BotTune.PauseSkillScale + 0.8f * (1f - AimSkill);
+                    NextBurstAt = FireUntil + pause;
                 }
             }
             else
