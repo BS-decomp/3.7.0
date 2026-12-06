@@ -77,9 +77,20 @@ internal static class Program
         Tests.Add(("weapon: zero ammo on every gun falls back to the knife", AllSlotsDryFallsBackToKnife));
         Tests.Add(("weapon: zombie keeps the knife and cannot reload or switch to the rifle", ZombieUsesKnifeOnly));
         Tests.Add(("weapon: respawn after going dry returns to slot 2 with full magazines", RespawnReturnsToPrimary));
+        Tests.Add(("weapon table: 38 client weapons decoded, AK-47 matches the asset", WeaponTableDecoded));
+        Tests.Add(("spread: 10 AK shots spend 10 rounds and cap the crosshair, 1 s decays it to 5", AccuracyGrowthAndDecay));
+        Tests.Add(("shotgun: one trigger pull fires every pellet and each pellet does zone damage", ShotgunPelletsDamage));
+        Tests.Add(("weapon: an id of another class or an unknown id is refused whole", WrongClassWeaponRejected));
         Tests.Add(("death: no input works while dead, server respawns on its own timer", DeathAndServerRespawn));
         Tests.Add(("anticheat: input/position cannot set hp, team, alive or move a dead body", InputCannotForgeState));
         Tests.Add(("idle: silent session is removed from the room, pinging one is not (--idle-timeout 5)", IdleTimeoutKicksSilentPlayer));
+        Tests.Add(("input queue: seq order, duplicates and rollbacks are dropped", InputQueueSeqOrder));
+        Tests.Add(("input queue: at most 8 frames per server tick, drain does not reset the window", InputQueuePerTickLimit));
+        Tests.Add(("input queue: overflow keeps 256 in order and drops the newest", InputQueueOverflow));
+        Tests.Add(("input queue: dt is clamped to 1..4 ticks and summed for simulation", InputQueueDtClampAndSum));
+        Tests.Add(("input queue: move/angles are clamped, non-finite frames rejected", InputQueueSanitizes));
+        Tests.Add(("protocol: a v6 client is denied at hello with an update message", ProtocolV6JoinDenied));
+        Tests.Add(("protocol: v7 CInput queues, legacy CInput/CPos are dropped and change nothing", WireV7InputAndLegacyPackets));
     }
 
     // ---------------------------------------------------------------- ammo
@@ -89,24 +100,24 @@ internal static class Program
         using Arena a = new();
         Player p = a.P;
 
-        for (int slot = 0; slot < Room.Weapons.Length; slot++)
+        for (int slot = 0; slot < 3; slot++)
         {
-            int magazine = Room.Weapons[slot].Magazine;
-            if (magazine <= 0)
+            WeaponInfo weapon = Room.WeaponFor(p, slot);
+            if (!weapon.UsesAmmo)
             {
                 Check.Eq(-1, p.Mag[slot], $"slot {slot} mag (melee, no ammo)");
                 Check.Eq(0, p.Reserve[slot], $"slot {slot} reserve (melee)");
                 continue;
             }
 
-            Check.Eq(magazine, p.Mag[slot], $"slot {slot} spawn magazine");
-            Check.Eq(magazine * 3, p.Reserve[slot], $"slot {slot} spawn reserve (3 spare mags)");
+            Check.Eq(weapon.Mag, p.Mag[slot], $"slot {slot} spawn magazine (client Ammo)");
+            Check.Eq(weapon.Reserve, p.Reserve[slot], $"slot {slot} spawn reserve (client MaxAmmo)");
         }
 
         Room.WeaponState state = a.Room.GetWeaponState(p);
         Check.Eq(2, state.Slot, "held slot after spawn");
-        Check.Eq(Room.Weapons[2].Magazine, state.MagMax, "MagMax comes from the weapon table");
-        Check.Eq(Room.Weapons[2].Magazine, state.Mag, "held magazine is full at spawn");
+        Check.Eq(Room.WeaponFor(p, 2).Mag, state.MagMax, "MagMax comes from the weapon table");
+        Check.Eq(Room.WeaponFor(p, 2).Mag, state.Mag, "held magazine is full at spawn");
         Check.Eq(0, p.ReloadEnd[2], "no reload running at spawn");
     }
 
@@ -134,7 +145,7 @@ internal static class Program
     {
         using Arena a = new();
         Player p = a.P;
-        int magazine = Room.Weapons[2].Magazine;
+        int magazine = Room.WeaponFor(p, 2).Mag;
         int reserve = p.Reserve[2];
 
         // Empty the magazine with real shots (not by poking the array).
@@ -172,9 +183,9 @@ internal static class Program
         long Total()
         {
             long total = 0;
-            for (int slot = 0; slot < Room.Weapons.Length; slot++)
+            for (int slot = 0; slot < 3; slot++)
             {
-                if (Room.Weapons[slot].Magazine <= 0) continue;
+                if (Room.WeaponFor(p, slot).Mag <= 0) continue;
                 total += p.Mag[slot] + p.Reserve[slot];
             }
             return total;
@@ -194,7 +205,7 @@ internal static class Program
         {
             byte slot = (byte)(i % 2 == 0 ? 1 : 2);
             a.Step(0.01f);
-            a.Room.SelectWeapon(p, slot, slot == 1 ? 1 : 12, 0, a.Now);
+            a.Room.SelectWeapon(p, slot, slot == 1 ? Room.PistolId : Room.RifleId, 0, a.Now);
             NoGain($"slot spam #{i}");
         }
 
@@ -203,7 +214,7 @@ internal static class Program
         {
             a.Step(Room.SwitchCooldown + 0.05f);
             byte slot = (byte)(i % 2 == 0 ? 1 : 2);
-            a.Room.SelectWeapon(p, slot, slot == 1 ? 1 : 12, 0, a.Now);
+            a.Room.SelectWeapon(p, slot, slot == 1 ? Room.PistolId : Room.RifleId, 0, a.Now);
             Check.Eq(slot, p.WeaponSlot, "switch after the cooldown is applied");
             NoGain("legal switch");
         }
@@ -211,7 +222,7 @@ internal static class Program
         // Reproduce the old exploit: start a reload, switch away, come back.
         long beforeReload = Total();
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 1, 1, 0, a.Now); // pistol
+        a.Room.SelectWeapon(p, 1, Room.PistolId, 0, a.Now); // pistol
         Check.Eq(1, p.WeaponSlot, "holding the pistol");
         int pistolMag = p.Mag[1];
         int pistolReserve = p.Reserve[1];
@@ -225,14 +236,14 @@ internal static class Program
 
         // Switch away mid-reload: the timer must be dropped, no refund.
         a.Step(0.05f);
-        a.Room.SelectWeapon(p, 2, 12, 0, a.Now);
+        a.Room.SelectWeapon(p, 2, Room.RifleId, 0, a.Now);
         Check.Eq(2, p.WeaponSlot, "switch away mid-reload is allowed");
         Check.Eq(0f, p.ReloadEnd[1], "holstered reload is cancelled");
         NoGain("switch away mid-reload");
 
         // Come back after the cooldown: still empty, no free magazine.
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        a.Room.SelectWeapon(p, 1, Room.PistolId, 0, a.Now);
         Check.Eq(0, p.Mag[1], "returning to the slot does not refill it");
         Check.Eq(pistolReserve, p.Reserve[1], "returning to the slot does not touch the reserve");
         NoGain("returning to the slot");
@@ -248,8 +259,8 @@ internal static class Program
         a.Step(0.1f);
         Check.True(p.ReloadEnd[1] > a.Now, "pressing reload again starts a fresh reload");
         a.Step(1.7f);
-        Check.Eq(Room.Weapons[1].Magazine, p.Mag[1], "reload fills the pistol magazine");
-        Check.Eq(pistolReserve - Room.Weapons[1].Magazine, p.Reserve[1], "reload spends exactly one magazine of reserve");
+        Check.Eq(Room.WeaponFor(p, 1).Mag, p.Mag[1], "reload fills the pistol magazine");
+        Check.Eq(pistolReserve - Room.WeaponFor(p, 1).Mag, p.Reserve[1], "reload spends exactly one magazine of reserve");
         NoGain("after a full reload");
     }
 
@@ -259,7 +270,7 @@ internal static class Program
     {
         using Arena a = new();
         Player p = a.P;
-        int magazine = Room.Weapons[2].Magazine;
+        int magazine = Room.WeaponFor(p, 2).Mag;
         int reserve = p.Reserve[2];
 
         // Клиент держит огонь, как это делает бот: 30 выстрелов, потом пусто.
@@ -308,10 +319,11 @@ internal static class Program
             TestClient.WeaponStateReply? reply = client.QueryWeapon();
             Check.True(reply.HasValue, "server answered CWeaponQuery");
             TestClient.WeaponStateReply s = reply!.Value;
+            Check.True(Weapons.TryGet(Room.RifleId, out WeaponInfo starter), "starter primary is in the table");
             Check.Eq(2, s.Slot, "query returns the held primary slot");
-            Check.Eq(Room.Weapons[2].Magazine, s.Mag, "query returns the real magazine");
-            Check.Eq(Room.Weapons[2].Magazine * 3, s.Reserve, "query returns the real reserve");
-            Check.Eq(Room.Weapons[2].Magazine, s.MagMax, "query returns the magazine size");
+            Check.Eq(starter.Mag, s.Mag, "query returns the real magazine");
+            Check.Eq(starter.Reserve, s.Reserve, "query returns the real reserve");
+            Check.Eq(starter.Mag, s.MagMax, "query returns the magazine size");
             Check.True(!s.Reloading, "no reload runs at spawn");
             Check.Eq(0, s.ReloadEndMs, "no reload end time at spawn");
             Check.Eq(12, s.WeaponId, "query returns the rifle id");
@@ -331,7 +343,7 @@ internal static class Program
         Check.True(!a.Room.TryWeaponQuery(a.P, a.Now, out _), "11th query in the same second is ignored");
         a.Step(1.01f);
         Check.True(a.Room.TryWeaponQuery(a.P, a.Now, out Room.WeaponState state), "the window resets after a second");
-        Check.Eq(Room.Weapons[2].Magazine, state.Mag, "reset window returns the live magazine");
+        Check.Eq(Room.WeaponFor(a.P, 2).Mag, state.Mag, "reset window returns the live magazine");
     }
 
     private static void DrySwitchToPistolKeepsAmmo()
@@ -352,14 +364,14 @@ internal static class Program
         Check.True(pistolMag > 0, "the pistol still has its spawn magazine");
 
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        a.Room.SelectWeapon(p, 1, Room.PistolId, 0, a.Now);
         Check.Eq(1, p.WeaponSlot, "pistol switch is allowed after the primary is dry");
         Check.Eq(pistolMag, p.Mag[1], "switch never refills the pistol magazine");
         Check.Eq(pistolReserve, p.Reserve[1], "switch never refills the pistol reserve");
         Check.Eq(0, p.Mag[2], "the holstered primary is not refilled either");
 
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        a.Room.SelectWeapon(p, 0, Room.KnifeId, 0, a.Now);
         Check.Eq(0, p.WeaponSlot, "knife is the last fallback");
         Check.Eq(0, p.Mag[2], "primary stays empty while holding the knife");
     }
@@ -384,14 +396,14 @@ internal static class Program
         Check.Eq(0, p.Reserve[2], "primary reserve is empty");
 
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        a.Room.SelectWeapon(p, 1, Room.PistolId, 0, a.Now);
         Check.Eq(1, p.WeaponSlot, "pistol switch is allowed after the primary is dry");
         DrainSlot(a, p, 1);
         Check.Eq(0, p.Mag[1], "pistol magazine is empty");
         Check.Eq(0, p.Reserve[1], "pistol reserve is empty");
 
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        a.Room.SelectWeapon(p, 0, Room.KnifeId, 0, a.Now);
         Check.Eq(0, p.WeaponSlot, "knife is the last fallback when every gun is dry");
         Check.Eq(0, p.Mag[2], "primary stays empty while holding the knife");
         Check.Eq(0, p.Reserve[2], "primary reserve stays empty while holding the knife");
@@ -412,7 +424,7 @@ internal static class Program
         a.Room.Respawn(p, a.Now);
         Check.Eq(0, p.WeaponSlot, "zombie respawn puts the knife in hand");
 
-        a.Room.SelectWeapon(p, 2, 12, 0, a.Now);
+        a.Room.SelectWeapon(p, 2, Room.RifleId, 0, a.Now);
         Check.Eq(0, p.WeaponSlot, "zombie cannot switch to the rifle slot");
         Check.Eq(17, p.WeaponId, "zombie holds the knife id");
 
@@ -437,10 +449,10 @@ internal static class Program
 
         DrainSlot(a, p, 2);
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        a.Room.SelectWeapon(p, 1, Room.PistolId, 0, a.Now);
         DrainSlot(a, p, 1);
         a.Step(Room.SwitchCooldown + 0.05f);
-        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        a.Room.SelectWeapon(p, 0, Room.KnifeId, 0, a.Now);
         Check.Eq(0, p.WeaponSlot, "the bot is on the knife before dying");
 
         p.Position = new Vector3(p.Position.X, a.Room.Map.Min.Y - 100f, p.Position.Z);
@@ -450,10 +462,193 @@ internal static class Program
         a.Step(p.RespawnAt - a.Now + 0.05f);
         Check.True(p.Alive, "server respawns without a client packet");
         Check.Eq(2, p.WeaponSlot, "respawn returns the player to the primary slot");
-        Check.Eq(Room.Weapons[2].Magazine, p.Mag[2], "primary magazine is full after respawn");
-        Check.Eq(Room.Weapons[2].Magazine * 3, p.Reserve[2], "primary reserve is full after respawn");
-        Check.Eq(Room.Weapons[1].Magazine, p.Mag[1], "pistol magazine is refilled after respawn");
+        Check.Eq(Room.WeaponFor(p, 2).Mag, p.Mag[2], "primary magazine is full after respawn");
+        Check.Eq(Room.WeaponFor(p, 2).Reserve, p.Reserve[2], "primary reserve is full after respawn");
+        Check.Eq(Room.WeaponFor(p, 1).Mag, p.Mag[1], "pistol magazine is refilled after respawn");
         Check.Eq(0f, p.ReloadEnd[0], "no stale reload timer after respawn");
+    }
+
+    // ------------------------------------------------------------- weapon table
+
+    /// <summary>
+    /// R2: the server table is not hand-written any more, it is decoded from
+    /// the client's GameSettings.asset. AK-47 is the canary: if the XOR
+    /// decoding drifts, these numbers are the first to go wrong.
+    /// </summary>
+    private static void WeaponTableDecoded()
+    {
+        Check.Eq(38, Weapons.All.Length, "all 38 client weapons decoded");
+
+        Check.True(Weapons.TryGet(1, out WeaponInfo ak), "AK-47 id 1 is in the table");
+        Check.Eq("AK-47", ak.Name, "AK name decrypted from ObscuredString");
+        Check.Eq(WeaponClass.Rifle, ak.Class, "AK class");
+        Check.Eq(30, ak.Mag, "AK client Ammo (magazine)");
+        Check.Eq(90, ak.Reserve, "AK client MaxAmmo (spare pool)");
+        Check.Near(0.1f, ak.Interval, 1e-6f, "AK FireRate");
+        Check.Near(2f, ak.ReloadTime, 1e-6f, "AK ReloadTime");
+        Check.Near(12f, ak.FireAccuracy, 1e-6f, "AK FireAccuracy");
+        // The old research note claimed 81.5; the asset and the 608 APK both
+        // encode 80.0 (0x42A00000), so 80 is the real client range.
+        Check.Near(80f, ak.Distance, 1e-6f, "AK Distance");
+        Check.Eq(70, ak.DamageFace, "AK face damage");
+        Check.Eq(44, ak.DamageBody, "AK body damage");
+        Check.Eq(30, ak.DamageHand, "AK hand damage");
+        Check.Eq(26, ak.DamageLeg, "AK leg damage");
+
+        foreach (WeaponInfo w in Weapons.All)
+        {
+            Check.True(w.Id >= 1 && w.Id <= 38, $"weapon id {w.Id} is in range");
+            Check.True(w.Class is WeaponClass.Knife or WeaponClass.Pistol or WeaponClass.Rifle,
+                $"{w.Name} has a known class");
+            Check.True(w.UsesAmmo == (w.Class != WeaponClass.Knife),
+                $"{w.Name}: only firearms spend ammo");
+            Check.True(w.Bullets >= 1, $"{w.Name} fires at least one bullet");
+            Check.True(w.Interval > 0f, $"{w.Name} has a positive FireRate");
+            Check.True(w.ReloadTime > 0f, $"{w.Name} has a positive ReloadTime");
+            Check.True(w.DamageBody > 0 && w.DamageFace > 0 && w.DamageLeg > 0,
+                $"{w.Name} has positive zone damage");
+            Check.True(w.Class != WeaponClass.Knife || w.FireAccuracy == 0f,
+                $"{w.Name}: knives do not grow the crosshair");
+        }
+
+        Check.True(Weapons.FitsSlot(1, 2, out _), "AK fits the primary slot");
+        Check.True(!Weapons.FitsSlot(1, 1, out _), "AK does not fit the pistol slot");
+        Check.True(Weapons.FitsSlot(3, 1, out _), "Glock fits the pistol slot");
+        Check.True(!Weapons.FitsSlot(3, 2, out _), "Glock does not fit the primary slot");
+        Check.True(Weapons.FitsSlot(17, 0, out _), "Zombie knife fits the melee slot");
+    }
+
+    /// <summary>
+    /// R2: spread lives on the server. Ten AK shots spend ten rounds, the
+    /// crosshair grows by FireAccuracy*1.5 per shot and stops at the scene
+    /// cap 90, then slides back to 5 within a second of holding fire.
+    /// </summary>
+    private static void AccuracyGrowthAndDecay()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        Check.True(Weapons.TryGet(1, out WeaponInfo ak), "AK-47 id 1 is in the table");
+
+        a.Room.SelectWeapon(p, 2, 1, 0, a.Now);
+        Check.Eq(1, p.WeaponId, "AK selected in the primary slot");
+        a.Room.Respawn(p, a.Now); // full AK loadout, crosshair at its base value
+        Check.Eq(ak.Mag, p.Mag[2], "respawn loads the AK magazine from the table");
+        Check.Eq(ak.Reserve, p.Reserve[2], "respawn loads the AK spare pool from the table");
+        Check.Near(ak.Accuracy * Room.AccuracyScale, p.Accuracy, 1e-4f,
+            "drawn weapon crosshair = client Accuracy * 1.5");
+        Check.True(p.Accuracy < Room.MaxAccuracy, "crosshair starts below the cap");
+
+        int startMag = p.Mag[2];
+        // One tick slightly longer than the cooldown, ten ticks: exactly ten
+        // shots regardless of float drift at the interval boundary.
+        float step = ak.Interval + 0.001f;
+        a.HoldFire(seconds: 10 * step, step: step);
+        p.Buttons = 0; // release the trigger, like a real client
+        Check.Eq(startMag - 10, p.Mag[2], "10 AK shots spend exactly 10 rounds");
+        Check.Near(Room.MaxAccuracy, p.Accuracy, 1e-3f,
+            "crosshair grew by FireAccuracy*1.5 per shot and capped at MaxAccuracy");
+
+        int frames = 10;
+        for (int i = 0; i < frames; i++) a.Step(0.1f, 0.1f);
+        Check.Near(Room.AccuracyFloor, p.Accuracy, 1e-3f,
+            "one second without firing decays the crosshair to the 5 floor");
+        Check.Eq(startMag - 10, p.Mag[2], "the released trigger fired nothing during the decay");
+    }
+
+    /// <summary>
+    /// R2: FireBullets > 1. A shotgun must build one ray per pellet, each with
+    /// its own spread roll and its own zone damage, while spending a single
+    /// shell. The target is put right in front of the muzzle so every pellet
+    /// hits the body.
+    /// </summary>
+    private static void ShotgunPelletsDamage()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        Player dummy = a.AddDummy(2);
+        Check.True(p.Team != dummy.Team, "shooting range target is an enemy");
+
+        Check.True(Weapons.TryGet(25, out WeaponInfo spas), "SPAS-12 id 25 is in the table");
+        Check.Eq(6, spas.Bullets, "SPAS-12 fires 6 pellets per shell");
+
+        a.Room.SelectWeapon(p, 2, 25, 0, a.Now);
+        a.Room.Respawn(p, a.Now);
+        // Tight cone: the crosshair at its 5 floor, so nothing misses at 1.5 m.
+        Room.DecayAccuracy(p, 10f);
+        Check.Near(Room.AccuracyFloor, p.Accuracy, 1e-3f, "crosshair is at the floor for a tight cone");
+
+        p.Yaw = 0f;
+        p.Pitch = 25f; // aim down at the torso, not the head
+        dummy.Position = p.Position + new Vector3(0f, 0f, 1.5f);
+        dummy.SpawnProtect = 0f;
+        dummy.MaxHealth = 1000; // survive the blast so every pellet is counted
+        dummy.Health = 1000;
+
+        int startMag = p.Mag[2];
+        p.Buttons |= Protocol.BtnFire;
+        a.Step(0.02f, 0.02f);
+        p.Buttons = 0;
+
+        Check.Eq(startMag - 1, p.Mag[2], "one trigger pull spends one shell, not one per pellet");
+        int damage = 1000 - dummy.Health;
+        int perPellet = spas.DamageBody;
+        Check.Eq(6 * perPellet, damage,
+            $"6 pellets hit the body for {perPellet} each (got {damage})");
+        // The crosshair was decayed to the floor above, so the base is 5 and
+        // every pellet adds FireAccuracy * 1.5 on top of it.
+        Check.Near(Room.AccuracyFloor + 6 * spas.FireAccuracy * Room.AccuracyScale,
+            p.Accuracy, 1e-3f,
+            "the crosshair grew once per pellet, exactly like UICrosshair.Fire in the client loop");
+    }
+
+    /// <summary>
+    /// R2: CSelectWeapon is trusted only for ids that exist and match the
+    /// slot's class (0 knife, 1 pistol, 2 primary). A wrong-class or unknown
+    /// id changes nothing at all: no slot, no id, no ammo.
+    /// </summary>
+    private static void WrongClassWeaponRejected()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        int slot = p.WeaponSlot;
+        int id = p.WeaponId;
+        int mag = p.Mag[2];
+        int reserve = p.Reserve[2];
+
+        void Unchanged(string what)
+        {
+            Check.Eq(slot, p.WeaponSlot, what + ": held slot is unchanged");
+            Check.Eq(id, p.WeaponId, what + ": held id is unchanged");
+            Check.Eq(mag, p.Mag[2], what + ": primary magazine is unchanged");
+            Check.Eq(reserve, p.Reserve[2], what + ": primary reserve is unchanged");
+        }
+
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 2, 2, 0, a.Now); // Deagle is a pistol
+        Unchanged("pistol id in the primary slot");
+
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now); // AK-47 is a rifle
+        Unchanged("rifle id in the pistol slot");
+
+        a.Room.SelectWeapon(p, 0, 12, 0, a.Now); // UMP-45 is a rifle
+        Unchanged("rifle id in the knife slot");
+
+        a.Room.SelectWeapon(p, 2, 200, 0, a.Now); // not in the table
+        Unchanged("unknown weapon id");
+
+        a.Room.SelectWeapon(p, 2, -5, 0, a.Now); // negative: not an id
+        Unchanged("negative weapon id");
+
+        // A legal choice inside the same class is accepted and carries the
+        // slot's ammo over instead of handing out a free magazine.
+        Check.True(Weapons.TryGet(1, out WeaponInfo ak), "AK-47 id 1 is in the table");
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 2, 1, 0, a.Now);
+        Check.Eq(1, p.WeaponId, "AK accepted in the primary slot");
+        Check.Eq(2, p.WeaponSlot, "the player keeps holding the primary slot");
+        Check.Eq(Math.Min(mag, ak.Mag), p.Mag[2], "magazine is carried over, not refilled");
+        Check.Eq(Math.Min(reserve, ak.Reserve), p.Reserve[2], "spare pool is carried over, not refilled");
+        Check.True(p.Mag[2] + p.Reserve[2] <= mag + reserve, "changing the gun never creates ammo");
     }
 
     // ---------------------------------------------------------------- death
@@ -497,8 +692,8 @@ internal static class Program
         a.Step(p.RespawnAt - a.Now + 0.05f);
         Check.True(p.Alive, "server respawns on its own without any client packet");
         Check.Eq(maxHealth, p.Health, "respawn restores full hp");
-        Check.Eq(Room.Weapons[2].Magazine, p.Mag[2], "respawn restores a full magazine");
-        Check.Eq(Room.Weapons[2].Magazine * 3, p.Reserve[2], "respawn restores the spawn reserve");
+        Check.Eq(Room.WeaponFor(p, 2).Mag, p.Mag[2], "respawn restores a full magazine");
+        Check.Eq(Room.WeaponFor(p, 2).Reserve, p.Reserve[2], "respawn restores the spawn reserve");
         Check.True(p.Position.Y > a.Room.Map.Min.Y && p.Position.Y < a.Room.Map.Max.Y,
             "respawn puts the player inside the map bounds");
         Check.Eq(0f, p.ReloadEnd[2], "no reload timer survives respawn");
@@ -618,6 +813,270 @@ internal static class Program
         }
     }
 
+    // ---------------------------------------------------------- input queue
+
+    private static void InputQueueSeqOrder()
+    {
+        PlayerInputQueue q = new();
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(1, 1, 0.5f, 0f, 90f, 0f, Protocol.BtnJump), "seq 1 accepted");
+        Check.Eq(InputAccept.Stale, q.Enqueue(1, 1, 1f, 1f, 0f, 0f, 0), "duplicate seq 1 is dropped");
+        Check.Eq(1u, q.LastAccepted, "duplicate does not advance LastAccepted");
+        Check.Eq(InputAccept.Accepted, q.Enqueue(3, 1, 0f, 0f, 0f, 0f, 0), "seq 3 accepted");
+        Check.Eq(InputAccept.Stale, q.Enqueue(2, 1, 1f, 1f, 0f, 0f, 0), "rollback to seq 2 is dropped");
+        Check.Eq(InputAccept.Stale, q.Enqueue(0, 1, 1f, 1f, 0f, 0f, 0), "seq 0 is never accepted");
+        Check.Eq(3u, q.LastAccepted, "ack follows the newest accepted frame");
+        Check.Eq(2, q.Pending, "only the two real frames are queued");
+        Check.Eq(3L, q.DroppedStale, "duplicate, rollback and seq 0 are counted");
+    }
+
+    private static void InputQueuePerTickLimit()
+    {
+        PlayerInputQueue q = new();
+        q.BeginTick();
+        for (uint seq = 1; seq <= PlayerInputQueue.MaxPerTick; seq++)
+            Check.Eq(InputAccept.Accepted, q.Enqueue(seq, 1, 0f, 0f, 0f, 0f, 0), "frame " + seq + " fits in one tick");
+
+        Check.Eq(InputAccept.OverRate, q.Enqueue(9, 1, 0f, 0f, 0f, 0f, 0), "9th frame in one tick is over rate");
+        Check.Eq(8u, q.LastAccepted, "over-rate frame does not advance the ack");
+        Check.Eq(1L, q.DroppedOverRate, "over-rate drop is counted");
+
+        InputFrame[] buffer = new InputFrame[PlayerInputQueue.MaxPerTick];
+        Check.Eq(3, q.Drain(buffer, 3), "drain honours max");
+        Check.Eq(5, q.Pending, "drained frames leave the queue");
+        Check.Eq(InputAccept.OverRate, q.Enqueue(9, 1, 0f, 0f, 0f, 0f, 0), "drain does not open a new window");
+
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(9, 1, 0f, 0f, 0f, 0f, 0), "next tick accepts seq 9");
+        Check.Eq(9u, q.LastAccepted, "ack moves on the next tick");
+    }
+
+    private static void InputQueueOverflow()
+    {
+        PlayerInputQueue q = new();
+        uint seq = 0;
+        int ticks = PlayerInputQueue.Capacity / PlayerInputQueue.MaxPerTick;
+        for (int tick = 0; tick < ticks; tick++)
+        {
+            q.BeginTick();
+            for (int i = 0; i < PlayerInputQueue.MaxPerTick; i++)
+            {
+                seq++;
+                Check.Eq(InputAccept.Accepted, q.Enqueue(seq, 1, 0f, 0f, 0f, 0f, 0),
+                    "seq " + seq + " fits into the ring");
+            }
+        }
+
+        Check.Eq(PlayerInputQueue.Capacity, q.Pending, "ring holds 256 frames");
+        q.BeginTick();
+        Check.Eq(InputAccept.Full, q.Enqueue(++seq, 1, 0f, 0f, 0f, 0f, 0), "257th frame is dropped");
+        Check.Eq(PlayerInputQueue.Capacity, q.Pending, "full drop does not evict an older frame");
+        Check.Eq(1L, q.DroppedFull, "full drop is counted");
+
+        InputFrame[] frames = new InputFrame[PlayerInputQueue.Capacity];
+        Check.Eq(PlayerInputQueue.Capacity, q.Drain(frames, PlayerInputQueue.Capacity), "all frames drain");
+        Check.Eq(1u, frames[0].Seq, "oldest frame comes first");
+        Check.Eq((uint)PlayerInputQueue.Capacity, frames[^1].Seq, "newest frame comes last");
+        for (int i = 1; i < frames.Length; i++)
+            Check.True(frames[i].Seq == frames[i - 1].Seq + 1, "accepted range has no gaps at " + i);
+        Check.Eq(0, q.Pending, "queue is empty after drain");
+        Check.Eq(0, q.PendingDtTicks, "dt sum is empty after drain");
+    }
+
+    private static void InputQueueDtClampAndSum()
+    {
+        PlayerInputQueue q = new();
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(1, 0, 0f, 0f, 0f, 0f, 0), "dt 0 is accepted and clamped");
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(2, 2, 0f, 0f, 0f, 0f, 0), "dt 2 is accepted");
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(3, 200, 0f, 0f, 0f, 0f, 0), "dt 200 is accepted and clamped");
+
+        Check.Eq(7, q.PendingDtTicks, "dt sum keeps 1 + 2 + 4 ticks for simulation");
+        Check.Eq(7f / 60f, q.PendingSeconds, "dt sum is exposed in seconds");
+
+        InputFrame[] frames = new InputFrame[3];
+        Check.Eq(3, q.Drain(frames), "three frames drain");
+        Check.Eq((byte)1, frames[0].DtTicks, "dt 0 became 1 tick");
+        Check.Eq((byte)2, frames[1].DtTicks, "dt 2 stays 2 ticks");
+        Check.Eq((byte)4, frames[2].DtTicks, "dt 200 became 4 ticks");
+        Check.True(MathF.Abs(frames[1].Dt - 2f / 60f) < 1e-6f, "frame dt is ticks / 60");
+        Check.Eq(0, q.PendingDtTicks, "dt sum is cleared by drain");
+    }
+
+    private static void InputQueueSanitizes()
+    {
+        PlayerInputQueue q = new();
+        q.BeginTick();
+        Check.Eq(InputAccept.Accepted, q.Enqueue(1, 1, 5f, -9f, 765f, 200f, 0xFF), "finite frame is accepted");
+
+        InputFrame frame = default;
+        Check.True(q.TryDequeue(out frame), "frame is queued");
+        Check.Eq(1f, frame.MoveX, "moveX is clamped to 1");
+        Check.Eq(-1f, frame.MoveZ, "moveZ is clamped to -1");
+        Check.Eq(45f, frame.Yaw, "yaw wraps like Room.SetInput (765 % 360)");
+        Check.Eq(89f, frame.Pitch, "pitch is clamped to 89");
+        Check.Eq((byte)0xFF, frame.Buttons, "buttons keep reload/crouch bits untouched");
+
+        q.BeginTick();
+        Check.Eq(InputAccept.Invalid, q.Enqueue(2, 1, float.NaN, 0f, 0f, 0f, 0), "NaN move is rejected");
+        Check.Eq(InputAccept.Invalid, q.Enqueue(3, 1, 0f, 0f, float.PositiveInfinity, 0f, 0), "infinite yaw is rejected");
+        Check.Eq(1u, q.LastAccepted, "invalid frames do not advance the ack");
+        Check.Eq(0, q.Pending, "invalid frames never enter the queue");
+        Check.Eq(2L, q.DroppedInvalid, "invalid frames are counted");
+    }
+
+    // ------------------------------------------------------- protocol v7 wire
+
+    private static (NetServer Server, int Port) StartBareServer(string tag)
+    {
+        Dictionary<string, MapData> maps = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Bust"] = TestMap,
+            ["Others/Bust"] = TestMap,
+            [TestMap.Key] = TestMap
+        };
+        int port = FreeUdpPort();
+        Config config = new()
+        {
+            Port = port,
+            IdleTimeout = 60f,
+            BotsEnabled = false,
+            TickRate = 30
+        };
+        string dir = Path.Combine(TempRoot, "r31-" + tag);
+        Directory.CreateDirectory(dir);
+        NetServer server = new(config, maps, new Db(Path.Combine(dir, tag + ".db")), MapRules.Default);
+        Check.True(server.Start(), "test server listens on 127.0.0.1:" + port);
+        return (server, port);
+    }
+
+    private static void ProtocolV6JoinDenied()
+    {
+        (NetServer server, int port) = StartBareServer("proto6");
+        EventBasedNetListener listener = new();
+        NetPeer? peer = null;
+        string? deny = null;
+        listener.PeerConnectedEvent += p => peer = p;
+        listener.NetworkReceiveEvent += (_, reader, _, _) =>
+        {
+            NetDataReader r = new(reader.GetRemainingBytes());
+            if (r.AvailableBytes < 1) return;
+            if (r.GetByte() == Protocol.SJoinDeny) deny = r.GetString();
+        };
+
+        NetManager net = new(listener) { UpdateTime = 15, AutoRecycle = true };
+        try
+        {
+            net.Start();
+            net.Connect("127.0.0.1", port, Protocol.ConnectionKey);
+
+            float start = server.Now;
+            while (peer == null && server.Now - start < 5f)
+            {
+                server.Poll();
+                net.PollEvents();
+                Thread.Sleep(5);
+            }
+            Check.True(peer != null, "old client reaches the transport");
+
+            NetDataWriter w = new();
+            w.Put(Protocol.CHello);
+            w.Put(Protocol.Version - 1); // exactly a v6 client
+            w.Put("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            peer!.Send(w, DeliveryMethod.ReliableOrdered);
+
+            start = server.Now;
+            while (deny == null && server.Now - start < 5f)
+            {
+                server.Poll();
+                net.PollEvents();
+                Thread.Sleep(5);
+            }
+
+            Check.True(deny != null, "v6 hello gets SJoinDeny");
+            Check.True(deny!.Contains("Обнови клиент", StringComparison.OrdinalIgnoreCase),
+                "deny text asks the player to update the client, got: \"" + deny + "\"");
+            Check.Eq(0, server.Rooms.PlayerCount, "v6 client never reaches a room");
+        }
+        finally
+        {
+            net.Stop();
+            server.Stop();
+        }
+    }
+
+    private static void WireV7InputAndLegacyPackets()
+    {
+        (NetServer server, int port) = StartBareServer("wirev7");
+        using TestClient client = new(port, server, "wirev7");
+        try
+        {
+            client.WaitConnected();
+            client.Hello();
+            client.SetName();
+            (int roomId, int playerId) = client.CreateRoom();
+
+            NetDataWriter input = new();
+            input.Put(Protocol.CInput);
+            input.Put(1u);                     // seq
+            input.Put((byte)2);                // dt = 2/60 s
+            input.Put(0.5f);                   // moveX
+            input.Put(-0.25f);                 // moveZ
+            input.Put(90f);                    // yaw
+            input.Put(10f);                    // pitch
+            input.Put((byte)(Protocol.BtnCrouch | Protocol.BtnReload));
+            Check.Eq(1 + Protocol.InputBodySize, input.Length, "v7 CInput is 23 bytes on the wire");
+            client.Send(input);
+
+            // The old 22-byte packet (seq + 4 floats + buttons) must be dropped
+            // whole instead of being parsed as if it had a dt byte.
+            NetDataWriter legacyInput = new();
+            legacyInput.Put(Protocol.CInput);
+            legacyInput.Put(2u);
+            legacyInput.Put(0f);
+            legacyInput.Put(0f);
+            legacyInput.Put(0f);
+            legacyInput.Put(0f);
+            legacyInput.Put((byte)0);
+            Check.Eq(1 + Protocol.LegacyInputBodySize, legacyInput.Length, "legacy CInput is 22 bytes");
+            client.Send(legacyInput);
+
+            // Legacy CPos must not move the authoritative body.
+            NetDataWriter legacyPos = new();
+            legacyPos.Put(Protocol.CPos);
+            legacyPos.Put(9000f);
+            legacyPos.Put(-5000f);
+            legacyPos.Put(9000f);
+            legacyPos.Put(0f);
+            legacyPos.Put(0f);
+            client.Send(legacyPos);
+
+            client.PumpFor(0.3f);
+            server.Tick(server.Now, 1f / 30f);
+
+            PlayerInputQueue? queue = PlayerInputs.Find(playerId);
+            Check.True(queue != null, "v7 player gets an input queue");
+            Check.Eq(1, queue!.Pending, "only the v7 frame is queued");
+            Check.Eq(1u, queue.LastAccepted, "v7 seq is remembered for the ack");
+            Check.Eq(2, queue.PendingDtTicks, "v7 dt is kept for simulation");
+            Check.Eq(1L, server.LegacyInputDrops, "old CInput layout is counted as dropped");
+            Check.Eq(1L, server.LegacyPosPackets, "old CPos packet is counted as ignored");
+
+            Room room = server.Rooms.Get(roomId)!;
+            Player p = room.Players[playerId];
+            Check.True(MathF.Abs(p.Position.X) < 1000f && MathF.Abs(p.Position.Z) < 1000f,
+                "legacy CPos cannot teleport the authoritative body");
+            Check.Eq(0f, p.MoveX, "legacy CPos is not treated as input");
+        }
+        finally
+        {
+            client.Stop();
+            server.Stop();
+        }
+    }
+
     // ------------------------------------------------------------- plumbing
 
     /// <summary>
@@ -714,6 +1173,12 @@ internal static class Check
     {
         if (!EqualityComparer<T>.Default.Equals(expected, actual))
             throw new CheckException($"{what}: expected {expected}, got {actual}");
+    }
+
+    public static void Near(float expected, float actual, float tolerance, string what)
+    {
+        if (!float.IsFinite(actual) || MathF.Abs(expected - actual) > tolerance)
+            throw new CheckException($"{what}: expected {expected} +-{tolerance}, got {actual}");
     }
 }
 

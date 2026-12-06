@@ -18,6 +18,10 @@ public sealed class NetServer
         public string Name = "";
         public Player? Player;
         public Room? Room;
+        public PlayerInputQueue? Input;
+        public int LegacyPosCount;
+        public int LegacyInputCount;
+        public float LastInputDropLog;
         public float ConnectedAt;
         public float LastPacketAt;
         public int Packets;
@@ -36,6 +40,10 @@ public sealed class NetServer
 
     public float Now => (float)_clock.Elapsed.TotalSeconds;
     public RoomManager Rooms => _rooms;
+
+    // Diagnostics (single-threaded, so plain counters are enough).
+    public long LegacyInputDrops { get; private set; }
+    public long LegacyPosPackets { get; private set; }
 
     public NetServer(Config config, Dictionary<string, MapData> maps, Db db, MapRules rules)
     {
@@ -80,6 +88,11 @@ public sealed class NetServer
 
     public void Tick(float now, float dt)
     {
+        // One rate window per server tick: a player may commit at most
+        // PlayerInputQueue.MaxPerTick inputs between two ticks.
+        foreach (Session session in _sessions.Values)
+            session.Input?.BeginTick();
+
         _rooms.Tick(now, dt);
         KickIdle(now);
     }
@@ -187,7 +200,7 @@ public sealed class NetServer
                     LeaveRoom(session, true);
                     break;
                 case Protocol.CInput:
-                    HandleInput(session, reader);
+                    HandleInput(session, reader, now);
                     break;
                 case Protocol.CSelectWeapon:
                     if (session.Room != null && session.Player != null)
@@ -216,7 +229,7 @@ public sealed class NetServer
                     HandleSetName(session, reader);
                     break;
                 case Protocol.CPos:
-                    HandlePos(session, reader);
+                    HandlePos(session);
                     break;
                 case Protocol.CWeaponQuery:
                     HandleWeaponQuery(session, now);
@@ -273,7 +286,7 @@ public sealed class NetServer
 
         if (version != Protocol.Version)
         {
-            Reject(session, "Server protocol " + Protocol.Version + ", client " + version);
+            Reject(session, $"Обнови клиент: сервер работает по протоколу v{Protocol.Version}, у клиента v{version}");
             return;
         }
         if (session.Authed) return;
@@ -424,6 +437,11 @@ public sealed class NetServer
         room.AddPlayer(player, Now);
         session.Room = room;
         session.Player = player;
+        // Fresh queue per join: a recycled player id must not inherit the
+        // previous session's sequence numbers or pending frames.
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+        session.Input = queue;
 
         NetDataWriter w = new();
         w.Put(Protocol.SJoinOk);
@@ -456,6 +474,8 @@ public sealed class NetServer
             Player player = session.Player;
             Room room = session.Room;
             MatchSummary? summary = room.RemovePlayer(player.Id, Now);
+            PlayerInputs.Remove(player.Id);
+            session.Input = null;
             Log($"{player.Name} left room {room.Id} kills={summary?.Kills ?? 0} deaths={summary?.Deaths ?? 0} " +
                 $"headshots={summary?.Headshots ?? 0} money={summary?.Money ?? 0} xp={summary?.Xp ?? 0}");
             if (notify && session.Authed)
@@ -466,6 +486,7 @@ public sealed class NetServer
         }
         session.Room = null;
         session.Player = null;
+        session.Input = null;
 
         if (notify)
         {
@@ -475,21 +496,44 @@ public sealed class NetServer
         }
     }
 
-    private void HandleInput(Session session, NetPacketReader reader)
+    /// <summary>
+    /// CInput v7: seq, dt ticks (1/60 s), move, angles and buttons. The packet
+    /// is parsed strictly by size: a v6 body (no dt) is dropped whole instead
+    /// of being misread, so a stale bot/client cannot inject garbage controls.
+    /// </summary>
+    private void HandleInput(Session session, NetPacketReader reader, float now)
     {
-        if (session.Room == null || session.Player == null) return;
+        if (session.Room == null || session.Player == null || session.Input == null) return;
+
+        if (reader.AvailableBytes != Protocol.InputBodySize)
+        {
+            LegacyInputDrops++;
+            session.LegacyInputCount++;
+            if (session.LegacyInputCount <= 5)
+                Log($"legacy CInput ({reader.AvailableBytes + 1} B) from {session.Player.Name}#{session.Player.Id} dropped, " +
+                    $"v{Protocol.Version} expects {Protocol.InputBodySize + 1} B");
+            return;
+        }
 
         uint seq = reader.GetUInt();
+        byte dtTicks = reader.GetByte();
         float moveX = reader.GetFloat();
         float moveZ = reader.GetFloat();
         float yaw = reader.GetFloat();
         float pitch = reader.GetFloat();
         byte buttons = reader.GetByte();
 
-        if (!float.IsFinite(moveX) || !float.IsFinite(moveZ) || !float.IsFinite(yaw) || !float.IsFinite(pitch))
-            return;
+        InputAccept result = session.Input.Enqueue(seq, dtTicks, moveX, moveZ, yaw, pitch, buttons);
+        if (result == InputAccept.Accepted) return;
 
-        session.Room.SetInput(session.Player, seq, moveX, moveZ, yaw, pitch, buttons, Now);
+        if (_config.Verbose && now - session.LastInputDropLog >= 1f)
+        {
+            session.LastInputDropLog = now;
+            Log($"[input] drop {session.Player.Name}#{session.Player.Id} {result} seq={seq} " +
+                $"pending={session.Input.Pending} stale={session.Input.DroppedStale} " +
+                $"rate={session.Input.DroppedOverRate} full={session.Input.DroppedFull} " +
+                $"invalid={session.Input.DroppedInvalid}");
+        }
     }
 
     /// <summary>
@@ -529,17 +573,20 @@ public sealed class NetServer
         Console.WriteLine($"[diag] {session.AccountId} {text}");
     }
 
-    private void HandlePos(Session session, NetPacketReader reader)
+    /// <summary>
+    /// CPos is legacy since v7: the server owns the body and ignores client
+    /// positions. The first five packets per session are logged so a stale
+    /// client is visible in the console, everything else is only counted.
+    /// </summary>
+    private void HandlePos(Session session)
     {
         if (session.Room == null || session.Player == null) return;
 
-        float x = reader.GetFloat();
-        float y = reader.GetFloat();
-        float z = reader.GetFloat();
-        float yaw = reader.GetFloat();
-        float pitch = reader.GetFloat();
-
-        session.Room.SetPosition(session.Player, x, y, z, yaw, pitch, Now);
+        LegacyPosPackets++;
+        session.LegacyPosCount++;
+        if (session.LegacyPosCount <= 5)
+            Log($"legacy CPos from {session.Player.Name}#{session.Player.Id} ignored " +
+                $"(server-authoritative since protocol {Protocol.Version})");
     }
 
     private void HandlePing(Session session, NetPacketReader reader)

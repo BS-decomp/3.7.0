@@ -18,28 +18,6 @@ public enum RoundState : byte
     EndRound = 3
 }
 
-public readonly struct WeaponDef
-{
-    public readonly string Name;
-    public readonly int Damage;
-    public readonly float Interval;
-    public readonly int Magazine;
-    public readonly float Range;
-    public readonly float Spread;
-    public readonly bool Automatic;
-
-    public WeaponDef(string name, int damage, float interval, int magazine, float range, float spread, bool automatic)
-    {
-        Name = name;
-        Damage = damage;
-        Interval = interval;
-        Magazine = magazine;
-        Range = range;
-        Spread = spread;
-        Automatic = automatic;
-    }
-}
-
 public readonly record struct MatchSummary(int Kills, int Deaths, int Headshots, long Money, long Xp)
 {
     public bool HasResult => Kills > 0 || Deaths > 0 || Headshots > 0 || Money > 0 || Xp > 0;
@@ -74,6 +52,14 @@ public sealed class Player
     public readonly float[] NextFire = new float[3];
     public readonly float[] ReloadEnd = new float[3];
     public float NextSwitch;
+    // Crosshair state, mirrors UICrosshair.Accuracy on the client: it grows
+    // per shot, decays to 5 over a second and starts at Accuracy * 1.5 when a
+    // gun is drawn. Lives on the server so cheating the client crosshair
+    // cannot tighten the real spread.
+    public float Accuracy = Room.AccuracyFloor;
+    /// <summary>Accuracy value the current decay tween starts from (the value
+    /// at the last shot), so the slide stays linear like the client DOTween.</summary>
+    public float AccuracyFrom = Room.AccuracyFloor;
     // Окно запросов CWeaponQuery: не чаще 10 раз в секунду с игрока.
     public float WeaponQueryWindow;
     public int WeaponQueryCount;
@@ -136,12 +122,43 @@ public sealed class Room
 
     public static bool Verbose;
 
-    public static readonly WeaponDef[] Weapons =
-    {
-        new("Knife", 55, 0.45f, -1, 2.2f, 0f, false),
-        new("Pistol", 26, 0.22f, 12, 120f, 0.012f, false),
-        new("Rifle", 33, 0.105f, 30, 200f, 0.018f, true)
-    };
+    // ---------------------------------------------------------------- weapons
+    //
+    // The three slots are fixed (0 knife, 1 pistol, 2 primary); the weapon
+    // inside a slot is the player's choice and comes from the client table in
+    // server/Weapons.g.cs, which tools/decode_weapons.py generates from
+    // GameSettings.asset. No hand-copied numbers live here any more.
+
+    /// <summary>Knife slot id, already used by zombies and bots.</summary>
+    public const int KnifeId = 17;
+    /// <summary>Starter pistol (Glock). Id 1 is the AK-47, a rifle, and is
+    /// therefore not a legal pistol any more.</summary>
+    public const int PistolId = 3;
+    /// <summary>Starter primary (UMP-45), kept from the previous build.</summary>
+    public const int RifleId = 12;
+
+    /// <summary>Per-slot weapon id used when the player has not chosen one.</summary>
+    public static readonly int[] SlotDefaults = { KnifeId, PistolId, RifleId };
+
+    // UICrosshair in every map scene: MaxAccuracy 90, Accuracy 10, Duration 1.
+    public const float MaxAccuracy = 90f;
+    public const float AccuracyFloor = 5f;
+    public const float AccuracyDecaySeconds = 1f;
+    /// <summary>Client SetAccuracy/Fire multiply the table value by 1.5.</summary>
+    public const float AccuracyScale = 1.5f;
+
+    // UICrosshair.Fire returns the crosshair offset in viewport units:
+    // x = Accuracy/1600, y = Accuracy/960. PlayerCamera.fieldOfView is 60 and
+    // the game runs 16:9, so a viewport offset becomes an angle through
+    // tan(a) = 2 * offset * tan(30) (times the aspect for the horizontal axis).
+    public const float VerticalFovDegrees = 60f;
+    public const float ViewportAspect = 16f / 9f;
+    private const float HorizontalPerViewport = 2f * ViewportAspect * 0.57735027f; // 2*tan(30)
+    private const float VerticalPerViewport = 2f * 0.57735027f;
+
+    private static readonly WeaponInfo FallbackWeapon = new(
+        KnifeId, "Knife", WeaponClass.Knife, 0, 0, 1f, 0.4f, 1.5f, 100, 60, 40, 30,
+        5f, 0f, 1, 0.001f, false, 10, 0.1f, 0f, 0f);
 
     private readonly Random _rng;
     private readonly Db _db;
@@ -357,6 +374,9 @@ public sealed class Room
                 if (!p.PosDriven) ApplyMovement(p, now, dt);
 
                 int slot = SlotOf(p);
+                // Crosshair cools down on server time, so a client that never
+                // draws or never fires cannot keep a laser-accurate spread.
+                DecayAccuracy(p, dt);
                 if ((p.Buttons & Protocol.BtnFire) != 0) TryFire(p, now);
                 if ((p.Buttons & Protocol.BtnReload) != 0) StartReload(p, now);
 
@@ -521,21 +541,36 @@ public sealed class Room
     }
 
     /// <summary>
-    /// One full magazine in the gun plus three spare magazines per firearm,
-    /// given once per spawn. The numbers come from the weapon table above:
-    /// rifle 30 + 3x30 = 30/90, pistol 12 + 3x12 = 12/36, knife has no ammo.
-    /// The magazine size must be exactly Weapons[slot].Magazine, otherwise
-    /// CanReload/FinishReload and the magazine limits disagree: with 90 in a
-    /// 30-round rifle the reload was refused until 61 rounds were fired and
-    /// then only topped the rifle up to 30.
+    /// Weapon the server uses for this player's slot. The slot always keeps
+    /// its class: a stale, unknown or wrong-class id falls back to the slot
+    /// default instead of borrowing another class's numbers.
+    /// </summary>
+    public static WeaponInfo WeaponFor(Player p, int slot)
+    {
+        slot = Math.Clamp(slot, 0, 2);
+        if (p.Zombie) slot = 0;
+        int id = slot < p.WeaponIds.Length ? p.WeaponIds[slot] : 0;
+        if (!Weapons.FitsSlot(id, slot, out WeaponInfo info))
+        {
+            if (!Weapons.FitsSlot(SlotDefaults[slot], slot, out info)) info = FallbackWeapon;
+        }
+        return info;
+    }
+
+    /// <summary>
+    /// Rounds in the gun at spawn and in the spare pool. The client model is
+    /// Ammo (loaded magazine) + MaxAmmo (spare pool): AK 30 + 90 = four
+    /// magazines, Glock 20 + 100. Knives never spend ammo, so the slot keeps
+    /// the -1 sentinel the reload code understands.
     /// </summary>
     private static void GiveLoadout(Player p, float now)
     {
-        for (int slot = 0; slot < Weapons.Length; slot++)
+        for (int slot = 0; slot < 3; slot++)
         {
-            int magazine = Weapons[slot].Magazine;
-            p.Mag[slot] = magazine > 0 ? magazine : -1;
-            p.Reserve[slot] = magazine > 0 ? magazine * 3 : 0;
+            WeaponInfo weapon = WeaponFor(p, slot);
+            bool usesAmmo = weapon.UsesAmmo;
+            p.Mag[slot] = usesAmmo ? weapon.Mag : -1;
+            p.Reserve[slot] = usesAmmo ? Math.Max(0, weapon.Reserve) : 0;
             p.ReloadEnd[slot] = 0f;
             p.NextFire[slot] = now;
         }
@@ -551,7 +586,6 @@ public sealed class Room
     {
         p.Alive = true;
         p.Velocity = Vector3.Zero;
-        GiveLoadout(p, now);
         p.SpawnProtect = now + 2f;
         // A fresh spawn gives the client a full grace window to send input.
         // Without this, a player whose timer already expired is killed on the
@@ -570,9 +604,9 @@ public sealed class Room
             p.MaxHealth = 1000;
             p.Health = 1000;
             p.WeaponSlot = 0;
-            p.WeaponIds[0] = 17;
+            p.WeaponIds[0] = KnifeId;
             p.WeaponSkinIds[0] = 0;
-            p.WeaponId = 17;
+            p.WeaponId = KnifeId;
             p.WeaponSkinId = 0;
         }
         else
@@ -580,10 +614,21 @@ public sealed class Room
             p.MaxHealth = 100;
             p.Health = 100;
             p.WeaponSlot = 2;
-            if (p.WeaponIds[2] <= 0) p.WeaponIds[2] = 12;
+            if (p.WeaponIds[2] <= 0) p.WeaponIds[2] = RifleId;
+            if (p.WeaponIds[1] <= 0) p.WeaponIds[1] = PistolId;
+            if (p.WeaponIds[0] <= 0) p.WeaponIds[0] = KnifeId;
             p.WeaponId = p.WeaponIds[2];
             p.WeaponSkinId = p.WeaponSkinIds[2];
         }
+
+        // A new life always starts with a fresh crosshair, exactly like the
+        // client does when the gun is drawn.
+        p.Accuracy = MathF.Min(MaxAccuracy, WeaponFor(p, SlotOf(p)).Accuracy * AccuracyScale);
+        p.AccuracyFrom = p.Accuracy;
+
+        // Full loadout comes after the slot ids above: the zombie override has
+        // to be in place before magazines are computed for slot 0.
+        GiveLoadout(p, now);
 
         SpawnPoint spawn = Map.GetSpawn(p.Team, _rng);
         Vector3 pos;
@@ -916,6 +961,97 @@ public sealed class Room
             Console.WriteLine($"[pos] teleport {p.Name}#{p.Id} trigger=\"{trigger.Name}\" to=({trigger.To.X:F2},{trigger.To.Y:F2},{trigger.To.Z:F2})");
     }
 
+    // ---------------------------------------------------------------- shooting
+
+    /// <summary>
+    /// Crosshair offset in viewport units, exactly the pair UICrosshair.Fire
+    /// hands to PlayerCamera.ViewportPointToRay. Horizontal spread is half the
+    /// vertical one (Accuracy/1600 vs Accuracy/960).
+    /// </summary>
+    public static Vector2 CrosshairSpread(float accuracy)
+    {
+        float half = MathF.Max(0f, accuracy);
+        return new Vector2(half / 1600f, half / 960f);
+    }
+
+    /// <summary>One random pellet offset applied to yaw/pitch, in degrees.</summary>
+    private (float Yaw, float Pitch) RollSpread(float accuracy)
+    {
+        Vector2 spread = CrosshairSpread(accuracy);
+        // Utils.RandomAccuracy: uniform inside [-x, x] and [-y, y].
+        float x = ((float)_rng.NextDouble() * 2f - 1f) * spread.X;
+        float y = ((float)_rng.NextDouble() * 2f - 1f) * spread.Y;
+        float yaw = MathF.Atan(x * HorizontalPerViewport) * (180f / MathF.PI);
+        float pitch = MathF.Atan(y * VerticalPerViewport) * (180f / MathF.PI);
+        return (yaw, pitch);
+    }
+
+    /// <summary>
+    /// Client crosshair growth: Accuracy += FireAccuracy * 1.5 per shot,
+    /// capped at the scene value 90 (UICrosshair.Fire + MaxAccuracy). Called
+    /// once per pellet, because the client calls UICrosshair.Fire per pellet.
+    /// </summary>
+    public static void GrowAccuracy(Player p, WeaponInfo weapon)
+    {
+        if (weapon.FireAccuracy == 0f) return;
+        p.Accuracy = MathF.Min(MaxAccuracy, p.Accuracy + weapon.FireAccuracy * AccuracyScale);
+        // The decay tween is re-created from the value at the last shot.
+        p.AccuracyFrom = p.Accuracy;
+    }
+
+    /// <summary>
+    /// Client crosshair decay: the DOTween in UICrosshair.Start pulls Accuracy
+    /// to 5 over Duration = 1 s. Approximated as a linear slide over a second;
+    /// it never goes below 5, matching the client tween end value.
+    /// </summary>
+    public static void DecayAccuracy(Player p, float dt)
+    {
+        if (dt <= 0f) return;
+        if (p.Accuracy <= AccuracyFloor)
+        {
+            p.Accuracy = AccuracyFloor;
+            return;
+        }
+        // Linear, not exponential: the client tween goes from the value at the
+        // last shot down to 5 over exactly Duration seconds.
+        float step = (p.AccuracyFrom - AccuracyFloor) * (dt / AccuracyDecaySeconds);
+        p.Accuracy = MathF.Max(AccuracyFloor, p.Accuracy - step);
+    }
+
+    /// <summary>
+    /// Damage zone from the hit point, mirroring PlayerSkinMember. The server
+    /// has one capsule (6 spheres on the axis, see Collision.RayPlayers), so
+    /// heights are used: top 0.35 m of a 1.8 m body is the face, below 0.55 m
+    /// the legs, everything in between the body. Hands cannot be separated
+    /// cheaply — every upper-body contact point sits on the capsule surface,
+    /// at the same horizontal distance from the centre — so hands are folded
+    /// into the body and use BodyDamage instead of HandDamage.
+    /// </summary>
+    public const int ZoneFace = 0;
+    public const int ZoneBody = 1;
+    public const int ZoneLeg = 2;
+
+    public static int ZoneOf(Vector3 hitPoint, Vector3 feet)
+    {
+        float above = hitPoint.Y - feet.Y;
+        if (above >= Collision.Height - 0.35f) return ZoneFace;
+        if (above < 0.55f) return ZoneLeg;
+        return ZoneBody;
+    }
+
+    public static int ZoneDamage(WeaponInfo weapon, int zone)
+    {
+        int damage = zone switch
+        {
+            ZoneFace => weapon.DamageFace,
+            ZoneLeg => weapon.DamageLeg,
+            _ => weapon.DamageBody
+        };
+        // The client rolls the table value with Random.Range(-5,5)/(-4,4)/(-3,3);
+        // the server keeps the table value itself so damage stays deterministic.
+        return Math.Max(1, damage);
+    }
+
     private void TryFire(Player p, float now)
     {
         // Strict order: nothing below may spend ammo or broadcast a shot
@@ -923,14 +1059,14 @@ public sealed class Room
         if (!p.Alive) return;
 
         int slot = SlotOf(p);
-        WeaponDef weapon = Weapons[slot];
+        WeaponInfo weapon = WeaponFor(p, slot);
 
         // (b) mid-reload: the trigger does nothing at all.
         if (p.ReloadEnd[slot] > 0f) return;
 
         // (c/d) empty magazine: start a reload instead of firing, and never
         // send a shot event for it.
-        if (weapon.Magazine > 0 && p.Mag[slot] <= 0)
+        if (weapon.UsesAmmo && p.Mag[slot] <= 0)
         {
             StartReload(p, now);
             return;
@@ -940,24 +1076,12 @@ public sealed class Room
         if (now < p.NextFire[slot]) return;
 
         // (f) spend the round, only for weapons that use ammo left after (c).
-        if (weapon.Magazine > 0) p.Mag[slot]--;
+        if (weapon.UsesAmmo) p.Mag[slot]--;
 
         // (g) from here on the shot is committed.
         p.NextFire[slot] = now + weapon.Interval;
 
         Vector3 eye = p.Position + new Vector3(0f, Collision.EyeHeight, 0f);
-        Vector3 dir = Collision.DirectionFromAngles(p.Yaw, p.Pitch);
-        if (weapon.Spread > 0f)
-        {
-            dir.X += ((float)_rng.NextDouble() - 0.5f) * weapon.Spread;
-            dir.Y += ((float)_rng.NextDouble() - 0.5f) * weapon.Spread;
-            dir.Z += ((float)_rng.NextDouble() - 0.5f) * weapon.Spread;
-            dir = Vector3.Normalize(dir);
-        }
-
-        float maxDist = weapon.Range;
-        bool worldHit = Map.Bvh.Raycast(eye, dir, maxDist, out float worldDist, out _);
-        if (worldHit) maxDist = worldDist;
 
         List<(int Id, Vector3 Feet, float Radius, float Height)> candidates = new();
         foreach (Player other in Players.Values)
@@ -967,15 +1091,44 @@ public sealed class Room
             candidates.Add((other.Id, other.Position, Collision.Radius, Collision.Height));
         }
 
-        bool playerHit = Collision.RayPlayers(eye, dir, maxDist, candidates, out int hitId, out float hitDist, out Vector3 hitPoint);
-        Vector3 end = playerHit ? hitPoint : eye + dir * maxDist;
-        bool headshot = false;
+        // FireBullets > 1 are the shotguns: every pellet is its own ray, its
+        // own crosshair growth and its own damage, exactly like
+        // PlayerWeapons.FireData looping UICrosshair.Fire + Physics.Raycast.
+        int pellets = Math.Max(1, weapon.Bullets);
+        Vector3 firstDir = Collision.DirectionFromAngles(p.Yaw, p.Pitch);
+        Vector3 end = eye + firstDir * weapon.Distance;
+        int lastHitId = 0;
+        bool anyHit = false;
+        bool anyHead = false;
 
-        if (playerHit && Players.TryGetValue(hitId, out Player? target))
+        for (int pellet = 0; pellet < pellets; pellet++)
         {
-            headshot = hitPoint.Y > target.Position.Y + Collision.Height - 0.35f;
-            int damage = Math.Max(1, (int)(weapon.Damage * (headshot ? 2.5f : 1f)));
-            Damage(target, p, damage, headshot, hitPoint, now);
+            (float yawOffset, float pitchOffset) = RollSpread(p.Accuracy);
+            Vector3 dir = Collision.DirectionFromAngles(p.Yaw + yawOffset, p.Pitch + pitchOffset);
+            if (pellet == 0) firstDir = dir;
+
+            float maxDist = weapon.Distance;
+            if (Map.Bvh.Raycast(eye, dir, maxDist, out float worldDist, out _)) maxDist = worldDist;
+
+            bool playerHit = Collision.RayPlayers(eye, dir, maxDist, candidates,
+                out int hitId, out _, out Vector3 hitPoint);
+            Vector3 pelletEnd = playerHit ? hitPoint : eye + dir * maxDist;
+            if (pellet == 0) end = pelletEnd;
+
+            if (playerHit && Players.TryGetValue(hitId, out Player? target))
+            {
+                int zone = ZoneOf(hitPoint, target.Position);
+                int damage = ZoneDamage(weapon, zone);
+                Damage(target, p, damage, zone == ZoneFace, hitPoint, now);
+                anyHit = true;
+                anyHead |= zone == ZoneFace;
+                lastHitId = hitId;
+                if (pellets == 1) end = pelletEnd;
+            }
+
+            // Spread grows after the pellet leaves, and only when the weapon
+            // has FireAccuracy (knives keep the crosshair still).
+            GrowAccuracy(p, weapon);
         }
 
         NetDataWriter w = new();
@@ -984,11 +1137,11 @@ public sealed class Room
         w.Put((ushort)p.Id);
         w.Put((byte)slot);
         w.Put(eye.X); w.Put(eye.Y); w.Put(eye.Z);
-        w.Put(dir.X); w.Put(dir.Y); w.Put(dir.Z);
+        w.Put(firstDir.X); w.Put(firstDir.Y); w.Put(firstDir.Z);
         w.Put(end.X); w.Put(end.Y); w.Put(end.Z);
-        w.Put((ushort)(playerHit ? hitId : 0));
-        w.Put((byte)(playerHit ? 1 : 0));
-        w.Put((byte)(headshot ? 1 : 0));
+        w.Put((ushort)(anyHit ? lastHitId : 0));
+        w.Put((byte)(anyHit ? 1 : 0));
+        w.Put((byte)(anyHead ? 1 : 0));
         w.Put((ushort)Math.Clamp(p.WeaponId, 0, 65535));
         w.Put((ushort)Math.Clamp(p.WeaponSkinId, 0, 65535));
         Broadcast(w.CopyData(), DeliveryMethod.ReliableOrdered);
@@ -1112,27 +1265,27 @@ public sealed class Room
         return count;
     }
 
-    /// <summary>Slot and archetype the server actually uses for this player.</summary>
+    /// <summary>Slot and class the server actually uses for this player.</summary>
     private static int SlotOf(Player p)
     {
         if (p.Zombie) return 0;
-        return Math.Clamp(p.WeaponSlot, 0, Weapons.Length - 1);
+        return Math.Clamp(p.WeaponSlot, 0, 2);
     }
-
-    private static float ReloadTime(int slot) => slot == 1 ? 1.6f : 2.2f;
 
     private static bool CanReload(Player p, int slot)
     {
-        WeaponDef weapon = Weapons[Math.Clamp(slot, 0, Weapons.Length - 1)];
-        if (weapon.Magazine <= 0) return false;
-        if (p.Mag[slot] >= weapon.Magazine) return false;
+        WeaponInfo weapon = WeaponFor(p, slot);
+        if (!weapon.UsesAmmo) return false;
+        if (p.Mag[slot] >= weapon.Mag) return false;
         return p.Reserve[slot] > 0;
     }
 
     /// <summary>
     /// Starts a reload for the held slot. Idempotent: pressing the reload
     /// button (or firing with an empty magazine) while a reload is already
-    /// running does not restart or shorten the timer.
+    /// running does not restart or shorten the timer. The timer is the
+    /// client's per-weapon ReloadTime, so a Glock (1.0 s) is not held to the
+    /// old 1.6 s pistol archetype.
     /// </summary>
     private void StartReload(Player p, float now)
     {
@@ -1140,16 +1293,17 @@ public sealed class Room
         int slot = SlotOf(p);
         if (p.ReloadEnd[slot] > 0f) return;
         if (!CanReload(p, slot)) return;
-        p.ReloadEnd[slot] = now + ReloadTime(slot);
+        WeaponInfo weapon = WeaponFor(p, slot);
+        p.ReloadEnd[slot] = now + MathF.Max(0.05f, weapon.ReloadTime);
         p.Buttons = 0;
     }
 
     private void FinishReload(Player p, int slot)
     {
         p.ReloadEnd[slot] = 0f;
-        WeaponDef weapon = Weapons[Math.Clamp(slot, 0, Weapons.Length - 1)];
-        if (weapon.Magazine <= 0) return;
-        int need = weapon.Magazine - p.Mag[slot];
+        WeaponInfo weapon = WeaponFor(p, slot);
+        if (!weapon.UsesAmmo) return;
+        int need = weapon.Mag - p.Mag[slot];
         if (need <= 0) return;
         int take = Math.Min(need, p.Reserve[slot]);
         if (take <= 0) return;
@@ -1250,30 +1404,34 @@ public sealed class Room
         if (!p.Alive) return;
 
         // (1) slot validation: this is the only thing that decides damage,
-        // ammo and the archetype.
+        // ammo and the weapon table row.
         if (slot > 2) return;
         if (Mode == GameMode.Zombie && p.Zombie)
         {
             slot = 0;
-            weaponId = 17;
+            weaponId = KnifeId;
             weaponSkinId = 0;
         }
 
-        // (2) the visual id belongs to the client item database, so the
-        // server only keeps it in range and substitutes a per-slot default
-        // when the client sends nothing usable (knife 17, pistol 1, rifle 12).
-        weaponId = Math.Clamp(weaponId, 0, 65535);
+        // (2) the weapon id must exist in the client table and belong to the
+        // slot's class. Anything else — unknown id, rifle id in the pistol
+        // slot, knife id in the primary slot — is refused whole: the held
+        // weapon, its ammo and its timers stay exactly as they were.
         weaponSkinId = Math.Clamp(weaponSkinId, 0, 65535);
-        if (weaponId <= 0) weaponId = slot == 0 ? 17 : slot == 1 ? 1 : 12;
+        if (weaponId <= 0) weaponId = SlotDefaults[slot];
+        if (!Weapons.FitsSlot(weaponId, slot, out WeaponInfo picked)) return;
 
         if (p.WeaponSlot == slot)
         {
             // Same slot (bots re-send it every 30 s): refresh the model only,
-            // never touch ammo or timers.
+            // never touch ammo or timers. A different id inside the same class
+            // converts the slot's ammo instead of refilling it (see below).
+            if (p.WeaponIds[slot] != weaponId) ConvertSlotAmmo(p, slot, picked);
             p.WeaponId = weaponId;
             p.WeaponSkinId = weaponSkinId;
             p.WeaponIds[slot] = weaponId;
             p.WeaponSkinIds[slot] = weaponSkinId;
+            p.Accuracy = MathF.Min(MaxAccuracy, picked.Accuracy * AccuracyScale);
             BroadcastWeapon(p);
             return;
         }
@@ -1288,13 +1446,41 @@ public sealed class Room
         // switch can never create ammo.
         p.ReloadEnd[oldSlot] = 0f;
 
+        if (p.WeaponIds[slot] != weaponId) ConvertSlotAmmo(p, slot, picked);
+
         p.WeaponSlot = slot;
         p.WeaponId = weaponId;
         p.WeaponSkinId = weaponSkinId;
         p.WeaponIds[slot] = weaponId;
         p.WeaponSkinIds[slot] = weaponSkinId;
         p.NextSwitch = now + SwitchCooldown;
+        // Drawing a gun resets the crosshair to its own base value, like
+        // PlayerWeapons calling UICrosshair.SetAccuracy on every select.
+        p.Accuracy = MathF.Min(MaxAccuracy, picked.Accuracy * AccuracyScale);
         BroadcastWeapon(p);
+    }
+
+    /// <summary>
+    /// Ammo when a player swaps to another weapon of the same class in the
+    /// same slot. It is never a free refill: the new gun gets the smaller of
+    /// (what the slot already had, the new gun's full loadout). Choosing an AK
+    /// after spawning with the UMP-45 therefore carries 25/90 over, not 30/90,
+    /// and switching back and forth cannot grow the total.
+    /// </summary>
+    private static void ConvertSlotAmmo(Player p, int slot, WeaponInfo next)
+    {
+        if (!next.UsesAmmo)
+        {
+            p.Mag[slot] = -1;
+            p.Reserve[slot] = 0;
+            p.ReloadEnd[slot] = 0f;
+            return;
+        }
+        int reserve = Math.Max(0, next.Reserve);
+        int mag = p.Mag[slot] < 0 ? 0 : p.Mag[slot];
+        p.Mag[slot] = Math.Min(mag, next.Mag);
+        p.Reserve[slot] = Math.Min(Math.Max(0, p.Reserve[slot]), reserve);
+        p.ReloadEnd[slot] = 0f;
     }
 
     private void BroadcastWeapon(Player p)
@@ -1443,7 +1629,8 @@ public sealed class Room
     public WeaponState GetWeaponState(Player p)
     {
         int slot = SlotOf(p);
-        int magMax = Math.Max(0, Weapons[slot].Magazine);
+        WeaponInfo weapon = WeaponFor(p, slot);
+        int magMax = weapon.UsesAmmo ? Math.Max(0, weapon.Mag) : 0;
         return new WeaponState(slot, Math.Max(0, p.Mag[slot]), Math.Max(0, p.Reserve[slot]), magMax,
             p.ReloadEnd[slot] > 0f, p.ReloadEnd[slot], p.WeaponId);
     }
