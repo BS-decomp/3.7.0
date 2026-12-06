@@ -2313,10 +2313,10 @@ public static class Bot
                 (reloadGate || (lowHp && !hasVisible)) &&
                 (hasVisible || (HasSound && now - SoundAt < 4f)))
             {
-                NextCoverAt = now + 2.5f;
                 Vector3 threatPos = hasVisible ? visiblePos : SoundPos;
                 if (TrySetCoverPath(now, threatPos))
                 {
+                    NextCoverAt = now + 2.5f;
                     // Держим укрытие до конца перезарядки, затем возвращаемся.
                     float coverFor = reloadGate
                         ? MathF.Max(2.4f, WpnReloadEndMs / 1000f + 0.4f)
@@ -2325,6 +2325,12 @@ public static class Bot
                     covering = true;
                     if (reloadGate) CoverReloads++;
                     Console.WriteLine($"[{Name}] cover reload={reloadGate} hp={MyHealth:F0}");
+                }
+                else
+                {
+                    // Укрытие не нашлось с первого раза: иначе кулдаун 2.5 с
+                    // съедал всю перезарядку и бот стоял на линии огня.
+                    NextCoverAt = now + 0.9f;
                 }
             }
 

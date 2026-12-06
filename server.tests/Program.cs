@@ -74,6 +74,9 @@ internal static class Program
         Tests.Add(("weapon: empty magazine denies the shot and the server starts a reload", EmptyMagDeniesShotAndReloads));
         Tests.Add(("weapon: query returns the real mag/reserve and is capped at 10/s", WeaponQueryStateAndLimit));
         Tests.Add(("weapon: after primary mag+reserve are gone the pistol is allowed and keeps its ammo", DrySwitchToPistolKeepsAmmo));
+        Tests.Add(("weapon: zero ammo on every gun falls back to the knife", AllSlotsDryFallsBackToKnife));
+        Tests.Add(("weapon: zombie keeps the knife and cannot reload or switch to the rifle", ZombieUsesKnifeOnly));
+        Tests.Add(("weapon: respawn after going dry returns to slot 2 with full magazines", RespawnReturnsToPrimary));
         Tests.Add(("death: no input works while dead, server respawns on its own timer", DeathAndServerRespawn));
         Tests.Add(("anticheat: input/position cannot set hp, team, alive or move a dead body", InputCannotForgeState));
         Tests.Add(("idle: silent session is removed from the room, pinging one is not (--idle-timeout 5)", IdleTimeoutKicksSilentPlayer));
@@ -359,6 +362,98 @@ internal static class Program
         a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
         Check.Eq(0, p.WeaponSlot, "knife is the last fallback");
         Check.Eq(0, p.Mag[2], "primary stays empty while holding the knife");
+    }
+
+    /// <summary>Fires real shots at the held weapon until mag+reserve are 0.</summary>
+    private static void DrainSlot(Arena a, Player p, int slot)
+    {
+        Check.Eq(slot, p.WeaponSlot, "draining the slot the player actually holds");
+        int guard = 0;
+        while ((p.Mag[slot] > 0 || p.Reserve[slot] > 0) && guard++ < 600)
+            a.HoldFire(seconds: 0.2f, step: 0.2f);
+        Check.True(guard < 600, $"slot {slot} ran dry by real shots");
+    }
+
+    private static void AllSlotsDryFallsBackToKnife()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        DrainSlot(a, p, 2);
+        Check.Eq(0, p.Mag[2], "primary magazine is empty");
+        Check.Eq(0, p.Reserve[2], "primary reserve is empty");
+
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        Check.Eq(1, p.WeaponSlot, "pistol switch is allowed after the primary is dry");
+        DrainSlot(a, p, 1);
+        Check.Eq(0, p.Mag[1], "pistol magazine is empty");
+        Check.Eq(0, p.Reserve[1], "pistol reserve is empty");
+
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        Check.Eq(0, p.WeaponSlot, "knife is the last fallback when every gun is dry");
+        Check.Eq(0, p.Mag[2], "primary stays empty while holding the knife");
+        Check.Eq(0, p.Reserve[2], "primary reserve stays empty while holding the knife");
+        Check.Eq(0, p.Mag[1], "pistol stays empty while holding the knife");
+    }
+
+    private static void ZombieUsesKnifeOnly()
+    {
+        using Arena a = new(GameMode.Zombie);
+        Player p = a.P;
+        a.AddDummy(2); // в зомби-режиме раунд стартует только с двумя телами
+        a.Step(Room.InfestationDelay + 0.2f); // StartRound -> PlayRound
+
+        // Принудительно делаем игрока зомби: сервер так и делает при заражении.
+        p.Zombie = true;
+        p.Team = 2;
+        p.MaxHealth = 1000;
+        a.Room.Respawn(p, a.Now);
+        Check.Eq(0, p.WeaponSlot, "zombie respawn puts the knife in hand");
+
+        a.Room.SelectWeapon(p, 2, 12, 0, a.Now);
+        Check.Eq(0, p.WeaponSlot, "zombie cannot switch to the rifle slot");
+        Check.Eq(17, p.WeaponId, "zombie holds the knife id");
+
+        Room.WeaponState state = a.Room.GetWeaponState(p);
+        Check.Eq(0, state.Slot, "state reports the knife slot");
+        Check.Eq(0, state.MagMax, "knife has no magazine size");
+        Check.Eq(0, state.Mag, "knife has no magazine");
+        Check.Eq(0, state.Reserve, "knife has no reserve");
+        Check.True(!state.Reloading, "knife is never reloading");
+
+        // Кнопка Reload на ноже не запускает перезарядку и ничего не портит.
+        a.Room.SetInput(p, p.LastInputSeq + 1, 0f, 0f, 0f, 0f, Protocol.BtnReload, a.Now);
+        a.Step(0.05f);
+        Check.Eq(0f, p.ReloadEnd[0], "knife cannot start a reload");
+        Check.Eq(-1, p.Mag[0], "knife keeps its melee sentinel, no ammo appears");
+    }
+
+    private static void RespawnReturnsToPrimary()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        DrainSlot(a, p, 2);
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        DrainSlot(a, p, 1);
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 0, 17, 0, a.Now);
+        Check.Eq(0, p.WeaponSlot, "the bot is on the knife before dying");
+
+        p.Position = new Vector3(p.Position.X, a.Room.Map.Min.Y - 100f, p.Position.Z);
+        a.Step(0.02f, 0.02f);
+        Check.True(!p.Alive, "falling out of the map kills the dry player");
+
+        a.Step(p.RespawnAt - a.Now + 0.05f);
+        Check.True(p.Alive, "server respawns without a client packet");
+        Check.Eq(2, p.WeaponSlot, "respawn returns the player to the primary slot");
+        Check.Eq(Room.Weapons[2].Magazine, p.Mag[2], "primary magazine is full after respawn");
+        Check.Eq(Room.Weapons[2].Magazine * 3, p.Reserve[2], "primary reserve is full after respawn");
+        Check.Eq(Room.Weapons[1].Magazine, p.Mag[1], "pistol magazine is refilled after respawn");
+        Check.Eq(0f, p.ReloadEnd[0], "no stale reload timer after respawn");
     }
 
     // ---------------------------------------------------------------- death
@@ -684,14 +779,23 @@ internal sealed class Arena : IDisposable
     public readonly Player P;
     public float Now = 100f;
 
-    public Arena()
+    public Arena(GameMode mode = GameMode.Tdm)
     {
         _net = new LoopbackPeer();
-        Room = new Room(1, "test", "", GameMode.Tdm, Program.TestMap, 16, 0f, Program.TestDb,
+        Room = new Room(1, "test", "", mode, Program.TestMap, 16, 0f, Program.TestDb,
             new[] { Program.TestMap });
         P = new Player { Id = 1, Peer = _net.Peer, Name = "tester" };
         Room.AddPlayer(P, Now); // starts the TDM round and respawns
         _net.Pump();
+    }
+
+    /// <summary>Second body so Zombie mode actually starts a round.</summary>
+    public Player AddDummy(int id)
+    {
+        Player p = new() { Id = id, Peer = _net.Peer, Name = "dummy" + id };
+        Room.AddPlayer(p, Now);
+        _net.Pump();
+        return p;
     }
 
     public void Step(float seconds, float dt = 0f)

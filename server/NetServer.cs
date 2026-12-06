@@ -522,6 +522,8 @@ public sealed class NetServer
     private void HandleDiag(Session session, NetPacketReader reader)
     {
         string text = reader.GetString();
+        // Diagnostics are only logged: never let a client write pages into the
+        // console or forge extra log lines.
         if (text.Length > 200) text = text[..200];
         text = text.Replace('\n', ' ').Replace('\r', ' ');
         Console.WriteLine($"[diag] {session.AccountId} {text}");
