@@ -19,6 +19,7 @@ public sealed class NetServer
         public Player? Player;
         public Room? Room;
         public float ConnectedAt;
+        public float LastPacketAt;
         public int Packets;
         public float WindowStart;
     }
@@ -29,6 +30,7 @@ public sealed class NetServer
     private readonly EventBasedNetListener _listener;
     private readonly NetManager _net;
     private readonly Dictionary<NetPeer, Session> _sessions = new();
+    private readonly List<Session> _idle = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private int _nextPlayerId = 1;
 
@@ -45,7 +47,7 @@ public sealed class NetServer
         {
             UnconnectedMessagesEnabled = true,
             BroadcastReceiveEnabled = true,
-            DisconnectTimeout = 15000,
+            DisconnectTimeout = (int)Math.Clamp(_config.IdleTimeout * 1000f + 5000f, 15000f, 65000f),
             UpdateTime = 15,
             AutoRecycle = true
         };
@@ -79,6 +81,35 @@ public sealed class NetServer
     public void Tick(float now, float dt)
     {
         _rooms.Tick(now, dt);
+        KickIdle(now);
+    }
+
+    /// <summary>
+    /// Drops players that stopped sending anything at all. The room is left
+    /// through the normal path (stats settled, slot freed, SPlayers sent) and
+    /// the peer is disconnected, so the client that comes back simply joins
+    /// again. Bots send input 30 times a second and never hit this.
+    /// </summary>
+    private void KickIdle(float now)
+    {
+        _idle.Clear();
+        foreach (Session session in _sessions.Values)
+        {
+            if (session.Room == null || session.Player == null) continue;
+            if (now - session.LastPacketAt < _config.IdleTimeout) continue;
+            _idle.Add(session);
+        }
+
+        foreach (Session session in _idle)
+        {
+            Player? player = session.Player;
+            Room? room = session.Room;
+            if (room == null || player == null) continue;
+            LeaveRoom(session, false);
+            Log($"idle {player.Name}#{player.Id} removed from room {room.Id} after " +
+                $"{_config.IdleTimeout:F0}s without packets");
+            session.Peer.Disconnect();
+        }
     }
 
     private void OnConnectionRequest(ConnectionRequest request)
@@ -97,6 +128,7 @@ public sealed class NetServer
         {
             Peer = peer,
             ConnectedAt = Now,
+            LastPacketAt = Now,
             WindowStart = Now,
             // Built-in bots connect from loopback. They must not write their
             // simulated stats into real accounts.
@@ -127,6 +159,7 @@ public sealed class NetServer
             if (!_sessions.TryGetValue(peer, out Session? session)) return;
 
             float now = Now;
+            session.LastPacketAt = now;
             if (now - session.WindowStart >= 1f)
             {
                 session.WindowStart = now;
@@ -162,7 +195,7 @@ public sealed class NetServer
                         byte weaponSlot = reader.GetByte();
                         int weaponId = reader.GetUShort();
                         int weaponSkinId = reader.GetUShort();
-                        session.Room.SelectWeapon(session.Player, weaponSlot, weaponId, weaponSkinId);
+                        session.Room.SelectWeapon(session.Player, weaponSlot, weaponId, weaponSkinId, now);
                     }
                     break;
                 case Protocol.CTeam:
@@ -459,6 +492,10 @@ public sealed class NetServer
     private void HandleDiag(Session session, NetPacketReader reader)
     {
         string text = reader.GetString();
+        // Diagnostics are only logged: never let a client write pages into the
+        // console or forge extra log lines.
+        if (text.Length > 200) text = text[..200];
+        text = text.Replace('\n', ' ').Replace('\r', ' ');
         Console.WriteLine($"[diag] {session.AccountId} {text}");
     }
 

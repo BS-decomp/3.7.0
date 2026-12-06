@@ -67,10 +67,14 @@ public sealed class Player
     public int WeaponSkinId;
     public readonly int[] WeaponIds = new int[3];
     public readonly int[] WeaponSkinIds = new int[3];
-    public int Ammo;
-    public int Reserve;
-    public float NextFire;
-    public float ReloadEnd;
+    // Ammo is tracked per weapon slot (0 knife, 1 pistol, 2 primary). The
+    // server is the only source of truth: switching slots never refills.
+    public readonly int[] Mag = new int[3];
+    public readonly int[] Reserve = new int[3];
+    public readonly float[] NextFire = new float[3];
+    public readonly float[] ReloadEnd = new float[3];
+    public float NextSwitch;
+    public float NextTeamAt;
     public int Kills;
     public int Deaths;
     public int Headshots;
@@ -116,6 +120,16 @@ public sealed class Room
     public const float MatchEndDelay = 5f;
     public const float MapChangeDelay = 5f;
     public const float RoundEndDelay = 8f;
+    public const float SwitchCooldown = 0.35f;
+    public const float TeamSwitchCooldown = 1f;
+    public const float RespawnDelay = 3f;
+
+    // A client that stops sending positions for this long has its body taken
+    // over by the server, so a frozen app cannot hover in the air.
+    public const float InputLostAfter = 2f;
+
+    // Preferred distance from a living enemy when the server picks a spawn.
+    public const float SpawnMinEnemyDistance = 8f;
 
     public static bool Verbose;
 
@@ -324,12 +338,30 @@ public sealed class Room
                 // count as a death. Bots and players stay alive until an
                 // actual enemy, the void or the round timer kills them.
 
+                // A frozen or minimised client sends no CPos: instead of
+                // letting the body hang where the last packet left it, the
+                // server takes it over. Gravity, falling, death and respawn
+                // keep running on server time, so freezing the app is never
+                // a way to become untouchable.
+                if (p.PosDriven && now - p.LastPosTime > InputLostAfter)
+                {
+                    p.PosDriven = false;
+                    p.MoveX = 0f;
+                    p.MoveZ = 0f;
+                    p.Buttons = 0;
+                }
+
                 if (!p.PosDriven) ApplyMovement(p, now, dt);
 
+                int slot = SlotOf(p);
                 if ((p.Buttons & Protocol.BtnFire) != 0) TryFire(p, now);
                 if ((p.Buttons & Protocol.BtnReload) != 0) StartReload(p, now);
 
-                if (p.ReloadEnd > 0f && now >= p.ReloadEnd) FinishReload(p);
+                // Only the slot the player is holding can finish a reload:
+                // a holstered reload is dropped in SelectWeapon and death
+                // clears every timer, so a dead or switched player can never
+                // get a free magazine from a stale ReloadEnd.
+                if (p.ReloadEnd[slot] > 0f && now >= p.ReloadEnd[slot]) FinishReload(p, slot);
             }
         }
 
@@ -388,8 +420,6 @@ public sealed class Room
                 p.Team = 2;
                 p.MaxHealth = 1000;
                 p.WeaponSlot = 0;
-                p.Ammo = -1;
-                p.Reserve = 0;
                 Respawn(p, now);
             }
         }
@@ -487,12 +517,34 @@ public sealed class Room
         }
     }
 
+    /// <summary>
+    /// One full magazine plus three spare magazines per firearm, given once
+    /// per spawn. The numbers come from the weapon table above: rifle
+    /// 3x30/9x30 = 90/270, pistol 3x12/9x12 = 36/108, knife has no ammo.
+    /// </summary>
+    private static void GiveLoadout(Player p, float now)
+    {
+        for (int slot = 0; slot < Weapons.Length; slot++)
+        {
+            int magazine = Weapons[slot].Magazine;
+            p.Mag[slot] = magazine > 0 ? magazine * 3 : -1;
+            p.Reserve[slot] = magazine > 0 ? magazine * 9 : 0;
+            p.ReloadEnd[slot] = 0f;
+            p.NextFire[slot] = now;
+        }
+        p.NextSwitch = now;
+    }
+
+    private static void CancelReload(Player p)
+    {
+        for (int slot = 0; slot < p.ReloadEnd.Length; slot++) p.ReloadEnd[slot] = 0f;
+    }
+
     public void Respawn(Player p, float now)
     {
         p.Alive = true;
         p.Velocity = Vector3.Zero;
-        p.ReloadEnd = 0f;
-        p.NextFire = now;
+        GiveLoadout(p, now);
         p.SpawnProtect = now + 2f;
         // A fresh spawn gives the client a full grace window to send input.
         // Without this, a player whose timer already expired is killed on the
@@ -501,6 +553,9 @@ public sealed class Room
         p.Buttons = 0;
         p.Crouch = false;
         p.Grounded = false;
+        p.MoveX = 0f;
+        p.MoveZ = 0f;
+        p.PosDriven = false;
 
         if (Mode == GameMode.Zombie && p.Zombie)
         {
@@ -512,8 +567,6 @@ public sealed class Room
             p.WeaponSkinIds[0] = 0;
             p.WeaponId = 17;
             p.WeaponSkinId = 0;
-            p.Ammo = -1;
-            p.Reserve = 0;
         }
         else
         {
@@ -523,14 +576,12 @@ public sealed class Room
             if (p.WeaponIds[2] <= 0) p.WeaponIds[2] = 12;
             p.WeaponId = p.WeaponIds[2];
             p.WeaponSkinId = p.WeaponSkinIds[2];
-            p.Ammo = 90;
-            p.Reserve = 270;
         }
 
         SpawnPoint spawn = Map.GetSpawn(p.Team, _rng);
         Vector3 pos;
         float spawnYaw;
-        if (!TryFindSpawn(p.Team, p.Cache, out pos, out spawnYaw))
+        if (!TryFindSpawn(p.Team, p.Cache, out pos, out spawnYaw, p))
         {
             pos = spawn.Position;
             spawnYaw = spawn.Euler.Y;
@@ -566,41 +617,74 @@ public sealed class Room
         BroadcastWeapon(p);
     }
 
-    private bool TryFindSpawn(int team, List<int> cache, out Vector3 position, out float yaw)
+    private bool TryFindSpawn(int team, List<int> cache, out Vector3 position, out float yaw, Player? self = null)
     {
         position = Vector3.Zero;
         yaw = 0f;
         int[] order = Map.SpawnOrder(team);
         if (order.Length == 0) return false;
 
-        for (int attempt = 0; attempt < 160; attempt++)
+        // The server owns spawn choice. Pass 0 uses only the player's own team
+        // spawns (or shared ones) and prefers a spot that is not right next to
+        // a living enemy; pass 1 falls back to any authored spawn on the map.
+        // A player is therefore never left dead or spawned inside geometry.
+        Vector3 bestPos = Vector3.Zero;
+        float bestYaw = 0f;
+        float bestEnemyDist = -1f;
+        bool hasBest = false;
+
+        for (int pass = 0; pass < 2; pass++)
         {
-            int index = order[attempt % order.Length];
-            SpawnPoint spawn = Map.GetSpawnByIndex(index, _rng);
-            Vector3 raw = spawn.Position;
+            hasBest = false;
+            bestEnemyDist = -1f;
+            for (int attempt = 0; attempt < 160; attempt++)
+            {
+                int index = order[attempt % order.Length];
+                SpawnPoint spawn = Map.GetSpawnByIndex(index, _rng);
+                if (pass == 0 && spawn.Team != 0 && spawn.Team != team) continue;
+                Vector3 raw = spawn.Position;
 
-            Vector3 probe = raw;
-            Vector3 zero = Vector3.Zero;
-            Collision.Resolve(Map, ref probe, ref zero, cache);
-            if ((probe - raw).LengthSquared() > 1.0f) continue;
+                Vector3 probe = raw;
+                Vector3 zero = Vector3.Zero;
+                Collision.Resolve(Map, ref probe, ref zero, cache);
+                if ((probe - raw).LengthSquared() > 1.0f) continue;
 
-            // The authored spawn height is usually 1-1.5 m above the floor
-            // (capsule centre). Never search far below it: that is how bots
-            // ended up on top of roofs and inside ceilings.
-            if (!Map.TryGroundHeight(probe, 0.45f, 3.0f, out float ground)) continue;
-            float drop = probe.Y - ground;
-            if (drop < -0.12f || drop > 2.5f) continue;
+                // The authored spawn height is usually 1-1.5 m above the floor
+                // (capsule centre). Never search far below it: that is how bots
+                // ended up on top of roofs and inside ceilings.
+                if (!Map.TryGroundHeight(probe, 0.45f, 3.0f, out float ground)) continue;
+                float drop = probe.Y - ground;
+                if (drop < -0.12f || drop > 2.5f) continue;
 
-            probe.Y = ground + 0.02f;
-            if (!Collision.TryFit(Map, ref probe, cache, 0.30f)) continue;
-            if (!Collision.CheckGround(Map, probe)) continue;
+                probe.Y = ground + 0.02f;
+                if (!Collision.TryFit(Map, ref probe, cache, 0.30f)) continue;
+                if (!Collision.CheckGround(Map, probe)) continue;
 
-            Vector3 head = probe + new Vector3(0f, 0.12f, 0f);
-            if (Map.Bvh.Raycast(head, Vector3.UnitY, 2.1f, out _, out _)) continue;
+                Vector3 head = probe + new Vector3(0f, 0.12f, 0f);
+                if (Map.Bvh.Raycast(head, Vector3.UnitY, 2.1f, out _, out _)) continue;
 
-            position = probe;
-            yaw = spawn.Euler.Y;
-            return true;
+                float enemyDist = self != null ? NearestEnemyDistance(self, probe) : float.MaxValue;
+                if (enemyDist >= SpawnMinEnemyDistance)
+                {
+                    position = probe;
+                    yaw = spawn.Euler.Y;
+                    return true;
+                }
+                if (enemyDist > bestEnemyDist)
+                {
+                    bestEnemyDist = enemyDist;
+                    bestPos = probe;
+                    bestYaw = spawn.Euler.Y;
+                    hasBest = true;
+                }
+            }
+
+            if (hasBest)
+            {
+                position = bestPos;
+                yaw = bestYaw;
+                return true;
+            }
         }
 
         // Last resort: a valid authored spawn with the floor resolved below it.
@@ -717,7 +801,7 @@ public sealed class Room
         {
             Vector3 safe;
             float safeYaw;
-            if (TryFindSpawn(p.Team, p.Cache, out safe, out safeYaw)) p.Position = safe;
+            if (TryFindSpawn(p.Team, p.Cache, out safe, out safeYaw, p)) p.Position = safe;
             else p.Position = new Vector3(0f, Map.Max.Y, 0f);
             p.Velocity = Vector3.Zero;
             p.Grounded = false;
@@ -827,22 +911,32 @@ public sealed class Room
 
     private void TryFire(Player p, float now)
     {
-        if (!p.Alive || now < p.NextFire || now < p.ReloadEnd) return;
+        // Strict order: nothing below may spend ammo or broadcast a shot
+        // before every gate has passed. No ammo, no EShot.
+        if (!p.Alive) return;
 
-        WeaponDef weapon = Weapons[Math.Clamp(p.WeaponSlot, 0, Weapons.Length - 1)];
-        if (Mode == GameMode.Zombie && p.Zombie) weapon = Weapons[0];
+        int slot = SlotOf(p);
+        WeaponDef weapon = Weapons[slot];
 
-        if (weapon.Magazine > 0)
+        // (b) mid-reload: the trigger does nothing at all.
+        if (p.ReloadEnd[slot] > 0f) return;
+
+        // (c/d) empty magazine: start a reload instead of firing, and never
+        // send a shot event for it.
+        if (weapon.Magazine > 0 && p.Mag[slot] <= 0)
         {
-            if (p.Ammo <= 0)
-            {
-                StartReload(p, now);
-                return;
-            }
-            p.Ammo--;
+            StartReload(p, now);
+            return;
         }
 
-        p.NextFire = now + weapon.Interval;
+        // (e) the previous shot's cooldown has not expired.
+        if (now < p.NextFire[slot]) return;
+
+        // (f) spend the round, only for weapons that use ammo left after (c).
+        if (weapon.Magazine > 0) p.Mag[slot]--;
+
+        // (g) from here on the shot is committed.
+        p.NextFire[slot] = now + weapon.Interval;
 
         Vector3 eye = p.Position + new Vector3(0f, Collision.EyeHeight, 0f);
         Vector3 dir = Collision.DirectionFromAngles(p.Yaw, p.Pitch);
@@ -881,7 +975,7 @@ public sealed class Room
         w.Put(Protocol.SEvent);
         w.Put(Protocol.EShot);
         w.Put((ushort)p.Id);
-        w.Put((byte)p.WeaponSlot);
+        w.Put((byte)slot);
         w.Put(eye.X); w.Put(eye.Y); w.Put(eye.Z);
         w.Put(dir.X); w.Put(dir.Y); w.Put(dir.Z);
         w.Put(end.X); w.Put(end.Y); w.Put(end.Z);
@@ -897,6 +991,20 @@ public sealed class Room
     {
         if (Mode == GameMode.Tdm) return a.Team == b.Team;
         return a.Zombie == b.Zombie;
+    }
+
+    /// <summary>Squared-free distance to the closest living enemy, for spawn choice.</summary>
+    private float NearestEnemyDistance(Player self, Vector3 point)
+    {
+        float best = float.MaxValue;
+        foreach (Player other in Players.Values)
+        {
+            if (other.Id == self.Id || !other.Alive) continue;
+            if (IsFriendly(self, other)) continue;
+            float dist = (other.Position - point).Length();
+            if (dist < best) best = dist;
+        }
+        return best;
     }
 
     private void Damage(Player target, Player? attacker, int amount, bool headshot, Vector3 point, float now)
@@ -927,8 +1035,9 @@ public sealed class Room
         victim.Alive = false;
         victim.Health = 0;
         victim.Deaths++;
-        victim.RespawnAt = now + 3f;
+        victim.RespawnAt = now + RespawnDelay;
         victim.Buttons = 0;
+        CancelReload(victim);
 
         if (killer != null && killer.Id != victim.Id)
         {
@@ -996,26 +1105,49 @@ public sealed class Room
         return count;
     }
 
+    /// <summary>Slot and archetype the server actually uses for this player.</summary>
+    private static int SlotOf(Player p)
+    {
+        if (p.Zombie) return 0;
+        return Math.Clamp(p.WeaponSlot, 0, Weapons.Length - 1);
+    }
+
+    private static float ReloadTime(int slot) => slot == 1 ? 1.6f : 2.2f;
+
+    private static bool CanReload(Player p, int slot)
+    {
+        WeaponDef weapon = Weapons[Math.Clamp(slot, 0, Weapons.Length - 1)];
+        if (weapon.Magazine <= 0) return false;
+        if (p.Mag[slot] >= weapon.Magazine) return false;
+        return p.Reserve[slot] > 0;
+    }
+
+    /// <summary>
+    /// Starts a reload for the held slot. Idempotent: pressing the reload
+    /// button (or firing with an empty magazine) while a reload is already
+    /// running does not restart or shorten the timer.
+    /// </summary>
     private void StartReload(Player p, float now)
     {
-        if (p.ReloadEnd > 0f || !p.Alive) return;
-        WeaponDef weapon = Weapons[Math.Clamp(p.WeaponSlot, 0, Weapons.Length - 1)];
-        if (weapon.Magazine <= 0) return;
-        if (p.Ammo >= weapon.Magazine) return;
-        if (p.Reserve <= 0) return;
-        p.ReloadEnd = now + (p.WeaponSlot == 1 ? 1.6f : 2.2f);
+        if (!p.Alive) return;
+        int slot = SlotOf(p);
+        if (p.ReloadEnd[slot] > 0f) return;
+        if (!CanReload(p, slot)) return;
+        p.ReloadEnd[slot] = now + ReloadTime(slot);
         p.Buttons = 0;
     }
 
-    private void FinishReload(Player p)
+    private void FinishReload(Player p, int slot)
     {
-        p.ReloadEnd = 0f;
-        WeaponDef weapon = Weapons[Math.Clamp(p.WeaponSlot, 0, Weapons.Length - 1)];
+        p.ReloadEnd[slot] = 0f;
+        WeaponDef weapon = Weapons[Math.Clamp(slot, 0, Weapons.Length - 1)];
         if (weapon.Magazine <= 0) return;
-        int need = weapon.Magazine - p.Ammo;
-        int take = Math.Min(need, p.Reserve);
-        p.Ammo += take;
-        p.Reserve -= take;
+        int need = weapon.Magazine - p.Mag[slot];
+        if (need <= 0) return;
+        int take = Math.Min(need, p.Reserve[slot]);
+        if (take <= 0) return;
+        p.Mag[slot] += take;
+        p.Reserve[slot] -= take;
     }
 
     public void SetInput(Player p, uint seq, float moveX, float moveZ, float yaw, float pitch, byte buttons, float now)
@@ -1106,9 +1238,12 @@ public sealed class Room
             Console.WriteLine($"[pos] correct {p.Name}#{p.Id} to=({p.Position.X:F2},{p.Position.Y:F2},{p.Position.Z:F2})");
     }
 
-    public void SelectWeapon(Player p, byte slot, int weaponId, int weaponSkinId)
+    public void SelectWeapon(Player p, byte slot, int weaponId, int weaponSkinId, float now)
     {
         if (!p.Alive) return;
+
+        // (1) slot validation: this is the only thing that decides damage,
+        // ammo and the archetype.
         if (slot > 2) return;
         if (Mode == GameMode.Zombie && p.Zombie)
         {
@@ -1116,20 +1251,42 @@ public sealed class Room
             weaponId = 17;
             weaponSkinId = 0;
         }
-        bool slotChanged = p.WeaponSlot != slot;
+
+        // (2) the visual id belongs to the client item database, so the
+        // server only keeps it in range and substitutes a per-slot default
+        // when the client sends nothing usable (knife 17, pistol 1, rifle 12).
+        weaponId = Math.Clamp(weaponId, 0, 65535);
+        weaponSkinId = Math.Clamp(weaponSkinId, 0, 65535);
+        if (weaponId <= 0) weaponId = slot == 0 ? 17 : slot == 1 ? 1 : 12;
+
+        if (p.WeaponSlot == slot)
+        {
+            // Same slot (bots re-send it every 30 s): refresh the model only,
+            // never touch ammo or timers.
+            p.WeaponId = weaponId;
+            p.WeaponSkinId = weaponSkinId;
+            p.WeaponIds[slot] = weaponId;
+            p.WeaponSkinIds[slot] = weaponSkinId;
+            BroadcastWeapon(p);
+            return;
+        }
+
+        // (3) rate limit. 2 -> 1 -> 2 used to hand out a full magazine on
+        // every tap; now a switch that comes too early is simply refused.
+        if (now < p.NextSwitch) return;
+
+        int oldSlot = Math.Clamp(p.WeaponSlot, 0, 2);
+        // A holstered reload is cancelled, and nothing is refunded: the
+        // magazine keeps what it had and the reserve stays untouched, so a
+        // switch can never create ammo.
+        p.ReloadEnd[oldSlot] = 0f;
+
         p.WeaponSlot = slot;
         p.WeaponId = weaponId;
         p.WeaponSkinId = weaponSkinId;
         p.WeaponIds[slot] = weaponId;
         p.WeaponSkinIds[slot] = weaponSkinId;
-        if (slotChanged)
-        {
-            p.ReloadEnd = 0f;
-            if (slot == 2) { p.Ammo = 90; p.Reserve = 270; }
-            else if (slot == 1) { p.Ammo = 36; p.Reserve = 108; }
-            else { p.Ammo = -1; p.Reserve = 0; }
-            p.NextFire = 0f;
-        }
+        p.NextSwitch = now + SwitchCooldown;
         BroadcastWeapon(p);
     }
 
@@ -1149,12 +1306,11 @@ public sealed class Room
     {
         if (Mode != GameMode.Tdm) return;
         if (team != 1 && team != 2) return;
-        if (p.Team == team)
-        {
-            Respawn(p, now);
-            SendPlayers();
-            return;
-        }
+
+        // Picking the team you already have used to force a respawn: that was
+        // a free heal, full ammo and a teleport, spammable from the team menu.
+        if (p.Team == team) return;
+        if (now < p.NextTeamAt) return;
 
         int maxPerTeam = Math.Max(1, MaxPlayers / 2);
         int blue = TeamCount(1);
@@ -1162,9 +1318,12 @@ public sealed class Room
         if (team == 1 && (blue >= maxPerTeam || blue > red)) return;
         if (team == 2 && (red >= maxPerTeam || red > blue)) return;
 
+        // A team change never respawns, heals or moves a living player; a
+        // dead one stays on the server timer and gets the new team's spawn
+        // when the server raises him.
         p.Team = team;
         p.Zombie = false;
-        Respawn(p, now);
+        p.NextTeamAt = now + TeamSwitchCooldown;
         SendPlayers();
     }
 
@@ -1248,7 +1407,7 @@ public sealed class Room
             if (p.Zombie) flags |= 2;
             if (p.Grounded) flags |= 4;
             if (p.Crouch) flags |= 8;
-            if (p.ReloadEnd > now) flags |= 16;
+            if (p.ReloadEnd[SlotOf(p)] > now) flags |= 16;
 
             w.Put((ushort)p.Id);
             w.Put(flags);
@@ -1267,6 +1426,28 @@ public sealed class Room
         }
 
         Broadcast(w.CopyData(), DeliveryMethod.Unreliable);
+    }
+
+    /// <summary>Server-side view of a weapon, for in-process bots.</summary>
+    public readonly record struct WeaponState(int Slot, int Mag, int Reserve, int MagMax, bool Reloading);
+
+    public WeaponState GetWeaponState(Player p)
+    {
+        int slot = SlotOf(p);
+        int magMax = Math.Max(0, Weapons[slot].Magazine);
+        return new WeaponState(slot, Math.Max(0, p.Mag[slot]), Math.Max(0, p.Reserve[slot]), magMax,
+            p.ReloadEnd[slot] > 0f);
+    }
+
+    public bool TryGetWeaponState(int playerId, out WeaponState state)
+    {
+        if (!Players.TryGetValue(playerId, out Player? p))
+        {
+            state = default;
+            return false;
+        }
+        state = GetWeaponState(p);
+        return true;
     }
 
     private void Broadcast(byte[] data, DeliveryMethod delivery)

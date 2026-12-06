@@ -84,6 +84,10 @@ public static class Bot
         public bool PathClimbing;
         public Vector3 PathClimbTarget;
         public float PathClimbPitch;
+        // Маршрут закончился в ближайшей достижимой к цели точке: сама цель
+        // за односторонним дропом/на другом острове. Признак нужен, чтобы не
+        // считать такую цель достигнутой и не лезть в стену по прямой.
+        public bool PathNearest;
         public float AimSkill;
         public float ReactionTime;
         public float NextScanAt;
@@ -1311,7 +1315,12 @@ public static class Bot
                 PathAt = now;
                 PathIndex = 0;
                 JumpIndex = -1;
-                if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds) || Path.Count == 0) return false;
+                // nearest=true: навмеш вернул путь до ближайшей достижимой
+                // точки, потому что сама цель за односторонним дропом.
+                PathNearest = false;
+                if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds, out bool nearest) || Path.Count == 0)
+                    return false;
+                PathNearest = nearest;
                 ok = true;
                 return true;
             }
@@ -1324,6 +1333,12 @@ public static class Bot
                     PathFails++;
                     if (PathFails % 200 == 1)
                         Console.WriteLine($"[path] fail {Name} map={Map?.Key ?? "?"} from=({MyPos.X:F1},{MyPos.Y:F1},{MyPos.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
+                }
+                else if (PathNearest && PathCalls % 400 == 1)
+                {
+                    // Цель недостижима направленно: маршрут идёт к ближайшей
+                    // достижимой точке. Пишем редко — только для диагностики.
+                    Console.WriteLine($"[path] nearest {Name} map={Map?.Key ?? "?"} to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1}) end=({Path[^1].X:F1},{Path[^1].Y:F1},{Path[^1].Z:F1})");
                 }
             }
         }
@@ -1746,9 +1761,10 @@ public static class Bot
                 int rank = (CampRank + attempt) % limit;
                 (int node, Vector3 basePos, float score) = camps[rank];
                 if (BadCamps.Contains(node)) continue;
-                // A camp in another component cannot be walked to from here;
-                // skip it before paying for a doomed A* query.
-                if (myComp >= 0 && Nav.ComponentOf(node) != myComp) continue;
+                // Раньше требовался общий SCC со стартом. Drop-линки
+                // односторонние, поэтому кемп ниже по уровню ложно
+                // отбрасывался. Теперь — проверка достижимости по DAG.
+                if (myComp >= 0 && !Nav.CanReachComp(myComp, node)) continue;
 
                 int guard = Nav.NearestNode(basePos + GuardOffset(), 3.0f, 1.8f);
                 Vector3 goal = guard >= 0 ? Nav.Nodes[guard].Pos : basePos;
@@ -2251,10 +2267,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Маршрута нет: вплотную и по видимости — прямо,
+                        // иначе шаг к узлу навмеша. В стену не идём.
+                        wish = NoPathStep(Goal, 2.2f);
                         if (wish.LengthSquared() < 0.0001f) jumpNow = true;
                     }
                     sprint = true;
@@ -2281,20 +2296,14 @@ public static class Bot
                     }
                     else if (CampSet && !CampReached)
                     {
-                        // The route vanished. Keep closing on the hold spot
-                        // directly; the stuck handler will blacklist a camp
-                        // that is truly unreachable.
-                        Vector3 to = CampPos - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Маршрут пропал. Прямо к точке сбора — только
+                        // вплотную и по видимости, иначе обход по навмешу;
+                        // застрявший кемп снимет обработчик stuck.
+                        wish = NoPathStep(CampPos, 2.2f);
                     }
                     else if (HasGoal && !CampSet)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        wish = NoPathStep(Goal, 2.2f);
                         if (wish.LengthSquared() < 0.0001f) jumpNow = true;
                     }
 
@@ -2403,17 +2412,15 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     else if (!tooHigh)
                     {
-                        Vector3 to = threat - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Прямой заход только вплотную и по видимости: зомби
+                        // за углом обходит по навмешу, а не стирает стену.
+                        wish = NoPathStep(threat, 2.0f);
                     }
 
                     float hd = HorizontalDist(MyPos, threat);
@@ -2443,10 +2450,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     sprint = true;
                 }
@@ -2477,10 +2483,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     sprint = memAge < 10f;
                 }
@@ -2498,10 +2503,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                 }
             }
@@ -2522,10 +2526,9 @@ public static class Bot
                     }
                     else
                     {
-                        Vector3 to = visiblePos - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Виден, но маршрута нет: подходим по узлам навмеша,
+                        // прямое движение — только вплотную и по видимости.
+                        wish = NoPathStep(visiblePos, 2.2f);
                     }
                     sprint = true;
                 }
@@ -2623,10 +2626,8 @@ public static class Bot
                 }
                 else if (HasGoal)
                 {
-                    Vector3 to = Goal - MyPos;
-                    to.Y = 0f;
-                    if (to.LengthSquared() > 0.01f)
-                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                    // Без маршрута — обход по навмешу, а не сквозь геометрию.
+                    wish = NoPathStep(Goal, 2.2f);
                 }
 
                 sprint = hasLead && HorizontalDist(MyPos, lead) > 10f;
@@ -2651,10 +2652,8 @@ public static class Bot
                 }
                 else if (HasGoal)
                 {
-                    Vector3 to = Goal - MyPos;
-                    to.Y = 0f;
-                    if (to.LengthSquared() > 0.01f)
-                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                    // Без маршрута — обход по навмешу, а не сквозь геометрию.
+                    wish = NoPathStep(Goal, 2.2f);
                 }
             }
 
@@ -2916,6 +2915,7 @@ public static class Bot
                 PathKinds.Clear();
                     PathIndex = 0;
                     JumpIndex = -1;
+                    PathNearest = false;
                     NextRepathAt = 0f;
 
                     // Stuck on the way into the hold spot: this camp is not
@@ -3753,7 +3753,9 @@ public static class Bot
                     ? Nav.RandomNodeNear(Rng, center, 38f)
                     : Nav.RandomNodeNear(Rng, MyPos, 30f);
                 if (index < 0) continue;
-                if (myComp >= 0 && Nav.ComponentOf(index) != myComp) continue;
+                // Как и с кемпами: не общий SCC, а достижимость по
+                // направленным линкам (дропы наверх не ходят, вниз — да).
+                if (myComp >= 0 && !Nav.CanReachComp(myComp, index)) continue;
                 Vector3 p = Nav.Nodes[index].Pos;
                 float dMe = HorizontalDist(p, MyPos);
                 if (dMe < 8f || dMe > 55f) continue;
@@ -3866,6 +3868,79 @@ public static class Bot
             }
 
             return false;
+        }
+
+        /// <summary>Прямое движение к цели допустимо только вплотную (≤2 м)
+        /// и при прямой видимости. Иначе бот гарантированно упирается в стену:
+        /// stuck каждые 0.7 с, репат, переворот AvoidSide — те самые круги.</summary>
+        private bool CanStepDirect(Vector3 target)
+        {
+            float hd = HorizontalDist(MyPos, target);
+            if (hd > 2.0f) return false;
+            if (MathF.Abs(target.Y - MyPos.Y) > 1.4f) return false;
+            if (Map == null || hd < 0.35f) return true;
+            Vector3 eye = MyPos + new Vector3(0f, 1.0f, 0f);
+            Vector3 aim = new(target.X, target.Y + 1.0f, target.Z);
+            Vector3 delta = aim - eye;
+            float len = delta.Length();
+            if (len < 0.3f) return true;
+            return !Map.Bvh.Raycast(eye, delta / len, len - 0.25f, out _, out _);
+        }
+
+        /// <summary>Маршрута нет. Порядок: прямо (вплотную + видимость) →
+        /// шаг к ближайшему узлу навмеша, который приближает к цели → цель
+        /// сбрасывается, и следующий тик возьмёт роум/патруль. Идти в
+        /// геометрию «по прямой» запрещено — это и был стир в стену.</summary>
+        private Vector3 NoPathStep(Vector3 target, float probe)
+        {
+            if (CanStepDirect(target))
+            {
+                Vector3 to = target - MyPos;
+                to.Y = 0f;
+                if (to.LengthSquared() > 0.01f)
+                {
+                    Vector3 dir = ChooseDirection(Vector3.Normalize(to), probe);
+                    if (dir.LengthSquared() > 0.0001f) return dir;
+                }
+            }
+            if (SteerByNavNodes(target, out Vector3 wish)) return wish;
+            // Ни видимости, ни узлов рядом: цель недостижима отсюда. Бросаем
+            // её и разрешаем выбор новой цели в этом же тике (роум/патруль).
+            HasGoal = false;
+            NextGoalRetryAt = 0f;
+            return Vector3.Zero;
+        }
+
+        /// <summary>Шаг по узлу навмеша в радиусе 3 м, который приближает к
+        /// цели: обход препятствия по графу, а не по прямой через стену.</summary>
+        private bool SteerByNavNodes(Vector3 target, out Vector3 wish)
+        {
+            wish = Vector3.Zero;
+            if (Nav == null) return false;
+            float current = HorizontalDist(MyPos, target);
+            int best = -1;
+            float bestScore = float.MaxValue;
+            foreach (int i in Nav.NearestNodes(MyPos, 3.0f, 2.2f, 32))
+            {
+                Vector3 p = Nav.Nodes[i].Pos;
+                float d = HorizontalDist(p, target);
+                if (d > current - 0.6f) continue;
+                Vector3 step = p - MyPos;
+                step.Y = 0f;
+                if (step.LengthSquared() < 0.09f) continue;
+                float score = d + MathF.Abs(p.Y - MyPos.Y) * 1.5f;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = i;
+                }
+            }
+            if (best < 0) return false;
+            Vector3 node = Nav.Nodes[best].Pos;
+            Vector3 dir = node - MyPos;
+            dir.Y = 0f;
+            wish = ChooseDirection(Vector3.Normalize(dir), 1.2f);
+            return wish.LengthSquared() > 0.0001f;
         }
 
         private Vector3 ChooseDirection(Vector3 desired, float probe)
