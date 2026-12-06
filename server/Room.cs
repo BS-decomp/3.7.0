@@ -518,17 +518,21 @@ public sealed class Room
     }
 
     /// <summary>
-    /// One full magazine plus three spare magazines per firearm, given once
-    /// per spawn. The numbers come from the weapon table above: rifle
-    /// 3x30/9x30 = 90/270, pistol 3x12/9x12 = 36/108, knife has no ammo.
+    /// One full magazine in the gun plus three spare magazines per firearm,
+    /// given once per spawn. The numbers come from the weapon table above:
+    /// rifle 30 + 3x30 = 30/90, pistol 12 + 3x12 = 12/36, knife has no ammo.
+    /// The magazine size must be exactly Weapons[slot].Magazine, otherwise
+    /// CanReload/FinishReload and the magazine limits disagree: with 90 in a
+    /// 30-round rifle the reload was refused until 61 rounds were fired and
+    /// then only topped the rifle up to 30.
     /// </summary>
     private static void GiveLoadout(Player p, float now)
     {
         for (int slot = 0; slot < Weapons.Length; slot++)
         {
             int magazine = Weapons[slot].Magazine;
-            p.Mag[slot] = magazine > 0 ? magazine * 3 : -1;
-            p.Reserve[slot] = magazine > 0 ? magazine * 9 : 0;
+            p.Mag[slot] = magazine > 0 ? magazine : -1;
+            p.Reserve[slot] = magazine > 0 ? magazine * 3 : 0;
             p.ReloadEnd[slot] = 0f;
             p.NextFire[slot] = now;
         }

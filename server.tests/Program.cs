@@ -1,0 +1,740 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using LiteNetLib;
+using LiteNetLib.Utils;
+using VlalStrike.Server;
+
+namespace VlalStrike.Tests;
+
+// Minimal test runner: no NuGet test framework, so the suite can run on a
+// phone with no network. Every test is a player-visible scenario driven
+// through the real server API; a failure stops that test only.
+internal static class Program
+{
+    internal static string RepoRoot = "";
+    internal static MapData TestMap = null!;
+    internal static Db TestDb = null!;
+    internal static string TempRoot = "";
+
+    private static readonly List<(string Name, Action Body)> Tests = new();
+
+    private static int Main()
+    {
+        EnableSqliteFromNoExecStorage();
+        RepoRoot = FindRepoRoot();
+        TempRoot = Path.Combine(Path.GetTempPath(), "vlalstrike-tests-" + Environment.ProcessId);
+        Directory.CreateDirectory(TempRoot);
+
+        // One real map through the production loader: spawns, collision and
+        // the BVH behave exactly like on a live server.
+        MapData? bust = MapStore.LoadAll(Path.Combine(RepoRoot, "server", "maps", "Others", "Bust"))
+            .Values.FirstOrDefault(m => !m.IsZombie && m.Name == "Bust");
+        if (bust == null)
+        {
+            Console.WriteLine("FATAL: test map Bust.vlmap not found");
+            return 1;
+        }
+        TestMap = bust;
+        TestDb = new Db(Path.Combine(TempRoot, "unit.db"));
+
+        Console.WriteLine($"VlalStrike server tests, map={TestMap.Name}, repo={RepoRoot}");
+        Register();
+
+        int failed = 0;
+        foreach ((string name, Action body) in Tests)
+        {
+            try
+            {
+                body();
+                Console.WriteLine("PASS " + name);
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Console.WriteLine("FAIL " + name);
+                Console.WriteLine("     " + ex.Message);
+                if (ex is not CheckException) Console.WriteLine("     " + ex.GetType().Name + ": " + ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim());
+            }
+        }
+
+        Console.WriteLine($"{failed} failed, {Tests.Count - failed} passed, {Tests.Count} total");
+        try { Directory.Delete(TempRoot, true); } catch { /* best effort */ }
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static void Register()
+    {
+        Tests.Add(("ammo: spawn loadout matches the weapon table", AmmoSpawnLoadout));
+        Tests.Add(("ammo: N shots spend exactly one round each, cooldown is respected", AmmoShotsSpendExactly));
+        Tests.Add(("ammo: empty mag reloads, trigger does nothing and spends nothing mid-reload", AmmoReloadCycle));
+        Tests.Add(("weapon: slot spam never creates ammo and never refunds a reload", SlotSpamAndReloadCancel));
+        Tests.Add(("death: no input works while dead, server respawns on its own timer", DeathAndServerRespawn));
+        Tests.Add(("anticheat: input/position cannot set hp, team, alive or move a dead body", InputCannotForgeState));
+        Tests.Add(("idle: silent session is removed from the room, pinging one is not (--idle-timeout 5)", IdleTimeoutKicksSilentPlayer));
+    }
+
+    // ---------------------------------------------------------------- ammo
+
+    private static void AmmoSpawnLoadout()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        for (int slot = 0; slot < Room.Weapons.Length; slot++)
+        {
+            int magazine = Room.Weapons[slot].Magazine;
+            if (magazine <= 0)
+            {
+                Check.Eq(-1, p.Mag[slot], $"slot {slot} mag (melee, no ammo)");
+                Check.Eq(0, p.Reserve[slot], $"slot {slot} reserve (melee)");
+                continue;
+            }
+
+            Check.Eq(magazine, p.Mag[slot], $"slot {slot} spawn magazine");
+            Check.Eq(magazine * 3, p.Reserve[slot], $"slot {slot} spawn reserve (3 spare mags)");
+        }
+
+        Room.WeaponState state = a.Room.GetWeaponState(p);
+        Check.Eq(2, state.Slot, "held slot after spawn");
+        Check.Eq(Room.Weapons[2].Magazine, state.MagMax, "MagMax comes from the weapon table");
+        Check.Eq(Room.Weapons[2].Magazine, state.Mag, "held magazine is full at spawn");
+        Check.Eq(0, p.ReloadEnd[2], "no reload running at spawn");
+    }
+
+    private static void AmmoShotsSpendExactly()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        int startMag = p.Mag[2];
+
+        a.HoldFire(seconds: 10 * 0.12f, step: 0.12f);
+        Check.Eq(startMag - 10, p.Mag[2], "10 shots at 120 ms spend exactly 10 rounds");
+        Check.Eq(0f, p.ReloadEnd[2], "magazine is not empty yet, no reload");
+
+        // Fast trigger spam: the server cooldown (rifle 0.105 s) must cap the
+        // rate instead of trusting the client. 20 packets over 0.4 s can be at
+        // most 5 shots, never 20.
+        int before = p.Mag[2];
+        a.HoldFire(seconds: 0.40f, step: 0.02f);
+        int spent = before - p.Mag[2];
+        Check.True(spent <= 5, $"20 fire packets in 0.4 s spent {spent} rounds, cooldown allows at most 5");
+        Check.True(spent >= 1, "holding the trigger still fires at least once");
+    }
+
+    private static void AmmoReloadCycle()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        int magazine = Room.Weapons[2].Magazine;
+        int reserve = p.Reserve[2];
+
+        // Empty the magazine with real shots (not by poking the array).
+        a.HoldFire(seconds: magazine * 0.12f, step: 0.12f);
+        Check.Eq(0, p.Mag[2], "magazine is empty after firing every round");
+        Check.Eq(reserve, p.Reserve[2], "reserve untouched while firing");
+        Check.Eq(0f, p.ReloadEnd[2], "reload does not start before the trigger is pulled on an empty mag");
+
+        // Pulling the trigger on an empty magazine starts the reload.
+        a.HoldFire(seconds: 0.12f, step: 0.12f);
+        Check.True(p.ReloadEnd[2] > a.Now, "empty magazine starts a reload");
+        Room.WeaponState state = a.Room.GetWeaponState(p);
+        Check.True(state.Reloading, "snapshot flag 16 would report reloading");
+
+        int savedMag = p.Mag[2];
+        int savedReserve = p.Reserve[2];
+        a.HoldFire(seconds: 1.2f, step: 0.12f); // still inside the 2.2 s reload
+        Check.Eq(savedMag, p.Mag[2], "trigger mid-reload spends no rounds");
+        Check.Eq(savedReserve, p.Reserve[2], "trigger mid-reload spends no reserve");
+        Check.True(p.ReloadEnd[2] > a.Now, "reload is still running, not cut short by the trigger");
+
+        a.Step(1.2f); // past 2.2 s
+        Check.Eq(0f, p.ReloadEnd[2], "reload finished on the server timer");
+        Check.Eq(magazine, p.Mag[2], "magazine is full after the reload");
+        Check.Eq(reserve - magazine, p.Reserve[2], "reserve lost exactly the rounds moved into the magazine");
+    }
+
+    // -------------------------------------------------------------- weapons
+
+    private static void SlotSpamAndReloadCancel()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        long Total()
+        {
+            long total = 0;
+            for (int slot = 0; slot < Room.Weapons.Length; slot++)
+            {
+                if (Room.Weapons[slot].Magazine <= 0) continue;
+                total += p.Mag[slot] + p.Reserve[slot];
+            }
+            return total;
+        }
+
+        long start = Total();
+        Check.True(start > 0, "spawn gives ammo to count");
+
+        void NoGain(string what)
+        {
+            Check.True(Total() <= start, what + ": total ammo (mag+reserve) grew");
+        }
+
+        // 50 taps 10 ms apart: the 0.35 s switch cooldown must refuse most of
+        // them, and none of them may hand out ammo.
+        for (int i = 0; i < 50; i++)
+        {
+            byte slot = (byte)(i % 2 == 0 ? 1 : 2);
+            a.Step(0.01f);
+            a.Room.SelectWeapon(p, slot, slot == 1 ? 1 : 12, 0, a.Now);
+            NoGain($"slot spam #{i}");
+        }
+
+        // With a real pause each switch is accepted, still no ammo appears.
+        for (int i = 0; i < 4; i++)
+        {
+            a.Step(Room.SwitchCooldown + 0.05f);
+            byte slot = (byte)(i % 2 == 0 ? 1 : 2);
+            a.Room.SelectWeapon(p, slot, slot == 1 ? 1 : 12, 0, a.Now);
+            Check.Eq(slot, p.WeaponSlot, "switch after the cooldown is applied");
+            NoGain("legal switch");
+        }
+
+        // Reproduce the old exploit: start a reload, switch away, come back.
+        long beforeReload = Total();
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now); // pistol
+        Check.Eq(1, p.WeaponSlot, "holding the pistol");
+        int pistolMag = p.Mag[1];
+        int pistolReserve = p.Reserve[1];
+        a.HoldFire(seconds: pistolMag * 0.25f, step: 0.25f); // pistol cooldown 0.22
+        Check.Eq(0, p.Mag[1], "pistol magazine emptied");
+        a.HoldFire(seconds: 0.25f, step: 0.25f);
+        Check.True(p.ReloadEnd[1] > a.Now, "pistol reload started");
+        float reloadEnd = p.ReloadEnd[1];
+        NoGain("after emptying the pistol");
+        Check.Eq(beforeReload - pistolMag, Total(), "firing spent exactly the pistol magazine");
+
+        // Switch away mid-reload: the timer must be dropped, no refund.
+        a.Step(0.05f);
+        a.Room.SelectWeapon(p, 2, 12, 0, a.Now);
+        Check.Eq(2, p.WeaponSlot, "switch away mid-reload is allowed");
+        Check.Eq(0f, p.ReloadEnd[1], "holstered reload is cancelled");
+        NoGain("switch away mid-reload");
+
+        // Come back after the cooldown: still empty, no free magazine.
+        a.Step(Room.SwitchCooldown + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now);
+        Check.Eq(0, p.Mag[1], "returning to the slot does not refill it");
+        Check.Eq(pistolReserve, p.Reserve[1], "returning to the slot does not touch the reserve");
+        NoGain("returning to the slot");
+
+        // Waiting past the old reload end must not finish a dropped reload.
+        a.Step(reloadEnd - a.Now + 0.5f);
+        Check.Eq(0, p.Mag[1], "dropped reload never completes later");
+        Check.Eq(pistolReserve, p.Reserve[1], "dropped reload never spends reserve later");
+        NoGain("waiting past the dropped reload");
+
+        // A real reload still works.
+        p.Buttons |= Protocol.BtnReload;
+        a.Step(0.1f);
+        Check.True(p.ReloadEnd[1] > a.Now, "pressing reload again starts a fresh reload");
+        a.Step(1.7f);
+        Check.Eq(Room.Weapons[1].Magazine, p.Mag[1], "reload fills the pistol magazine");
+        Check.Eq(pistolReserve - Room.Weapons[1].Magazine, p.Reserve[1], "reload spends exactly one magazine of reserve");
+        NoGain("after a full reload");
+    }
+
+    // ---------------------------------------------------------------- death
+
+    private static void DeathAndServerRespawn()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        Check.True(p.Alive, "player spawns alive");
+        int maxHealth = p.MaxHealth;
+
+        // Die the way a live player dies when falling out of the map: the
+        // server body falls, no client decides the death.
+        p.Position = new Vector3(p.Position.X, a.Room.Map.Min.Y - 100f, p.Position.Z);
+        a.Step(0.02f, 0.02f);
+        Check.True(!p.Alive, "falling out of the map kills the player");
+        Check.Eq(0, p.Health, "dead player has 0 hp");
+        Check.True(p.RespawnAt > a.Now, "server scheduled a respawn");
+
+        Vector3 corpse = p.Position;
+        uint seq = p.LastInputSeq;
+        int slot = p.WeaponSlot;
+
+        // Nothing a client can send may work on a corpse.
+        a.Room.SetInput(p, seq + 5, 1f, 1f, 90f, 0f, (byte)(Protocol.BtnFire | Protocol.BtnReload), a.Now + 0.05f);
+        a.Room.SetPosition(p, 0f, 0f, 0f, 0f, 0f, a.Now + 0.05f);
+        a.Room.SelectWeapon(p, 1, 1, 0, a.Now + 0.05f);
+        p.Buttons |= (byte)(Protocol.BtnFire | Protocol.BtnReload);
+        a.Step(0.5f);
+        a.Step(0.5f);
+
+        Check.Eq(seq, p.LastInputSeq, "input sequence is not accepted while dead");
+        Check.Eq(0f, p.MoveX, "movement input is ignored while dead");
+        Check.True((p.Position - corpse).LengthSquared() < 1e-4f, "position input is ignored while dead");
+        Check.Eq(slot, p.WeaponSlot, "weapon switch is ignored while dead");
+        Check.Eq(0f, p.ReloadEnd[2], "reload cannot start while dead");
+        Check.True(!p.Alive, "player is still dead");
+
+        // Respawn is driven by the room timer only. This call is the only one
+        // made between death and revival: no packet, no client request.
+        a.Step(p.RespawnAt - a.Now + 0.05f);
+        Check.True(p.Alive, "server respawns on its own without any client packet");
+        Check.Eq(maxHealth, p.Health, "respawn restores full hp");
+        Check.Eq(Room.Weapons[2].Magazine, p.Mag[2], "respawn restores a full magazine");
+        Check.Eq(Room.Weapons[2].Magazine * 3, p.Reserve[2], "respawn restores the spawn reserve");
+        Check.True(p.Position.Y > a.Room.Map.Min.Y && p.Position.Y < a.Room.Map.Max.Y,
+            "respawn puts the player inside the map bounds");
+        Check.Eq(0f, p.ReloadEnd[2], "no reload timer survives respawn");
+
+        // A duplicate Respawn (double event, late timer) must not corrupt the
+        // state or multiply ammo.
+        int mag = p.Mag[2];
+        int reserve = p.Reserve[2];
+        a.Room.Respawn(p, a.Now);
+        a.Step(0.05f);
+        Check.True(p.Alive, "duplicate respawn keeps the player alive");
+        Check.Eq(maxHealth, p.Health, "duplicate respawn keeps full hp");
+        Check.Eq(mag, p.Mag[2], "duplicate respawn does not multiply the magazine");
+        Check.Eq(reserve, p.Reserve[2], "duplicate respawn does not multiply the reserve");
+    }
+
+    private static void InputCannotForgeState()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        int hp = p.Health;
+        int team = p.Team;
+        Vector3 pos = p.Position;
+
+        // CInput path: buttons, angles and movement. It may steer the player,
+        // never hp/team/alive or a teleport.
+        a.Room.SetInput(p, 1, 1f, -1f, 45f, -30f, 0xFF, a.Now);
+        Check.Eq(hp, p.Health, "CInput cannot change hp");
+        Check.Eq(team, p.Team, "CInput cannot change team");
+        Check.True(p.Alive, "CInput cannot change alive");
+        Check.True((p.Position - pos).LengthSquared() < 1e-4f, "CInput cannot teleport the body");
+
+        // CPos path: NaN and out-of-world positions must be rejected, and the
+        // packet carries no hp/team fields the server would trust.
+        a.Room.SetPosition(p, float.NaN, float.NaN, float.NaN, 0f, 0f, a.Now);
+        a.Room.SetPosition(p, 0f, a.Room.Map.Max.Y + 5000f, 0f, 0f, 0f, a.Now);
+        Check.Eq(hp, p.Health, "CPos cannot change hp");
+        Check.Eq(team, p.Team, "CPos cannot change team");
+        Check.True(p.Alive, "CPos cannot change alive");
+        Check.True(float.IsFinite(p.Position.X) && float.IsFinite(p.Position.Y) && float.IsFinite(p.Position.Z),
+            "CPos cannot inject non-finite coordinates");
+
+        // Late/duplicate input sequence is ignored, so a stale packet cannot
+        // rewind the player's controls.
+        a.Room.SetInput(p, 100, 0f, 0f, 0f, 0f, 0, a.Now);
+        a.Room.SetInput(p, 50, 1f, 1f, 0f, 0f, 0, a.Now);
+        Check.Eq(100u, p.LastInputSeq, "old input sequence is dropped");
+        Check.Eq(0f, p.MoveX, "dropped packet does not move the player");
+    }
+
+    // ----------------------------------------------------------------- idle
+
+    private static void IdleTimeoutKicksSilentPlayer()
+    {
+        Dictionary<string, MapData> maps = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Bust"] = TestMap,
+            ["Others/Bust"] = TestMap,
+            [TestMap.Key] = TestMap
+        };
+
+        int port = FreeUdpPort();
+        Config config = new()
+        {
+            Port = port,
+            IdleTimeout = 5f,
+            BotsEnabled = false,
+            TickRate = 30
+        };
+        string dir = Path.Combine(TempRoot, "idle");
+        Directory.CreateDirectory(dir);
+        NetServer server = new(config, maps, new Db(Path.Combine(dir, "idle.db")), MapRules.Default);
+        Check.True(server.Start(), "test server listens on 127.0.0.1:" + port);
+
+        using TestClient active = new(port, server, "idleA");
+        using TestClient silent = new(port, server, "idleB");
+        try
+        {
+            active.WaitConnected();
+            active.Hello();
+            active.SetName();
+            (int roomId, int activeId) = active.CreateRoom();
+            silent.WaitConnected();
+            silent.Hello();
+            silent.SetName();
+            (_, int silentId) = silent.Join(roomId);
+
+            Room? room = server.Rooms.Get(roomId);
+            Check.True(room != null, "room exists");
+            Check.Eq(2, room!.PlayerCount, "both clients joined the room");
+
+            float start = server.Now;
+            float nextPing = 0f;
+            while (server.Now - start < 6.5f)
+            {
+                active.Pump();
+                silent.Pump();
+                if (server.Now >= nextPing)
+                {
+                    active.Ping();
+                    nextPing = server.Now + 0.3f;
+                }
+                server.Tick(server.Now, 0.02f);
+                Thread.Sleep(20);
+            }
+
+            Room after = server.Rooms.Get(roomId)!;
+            Check.True(!after.Players.ContainsKey(silentId), "silent client was removed after --idle-timeout 5");
+            Check.True(after.Players.ContainsKey(activeId), "client that keeps sending packets stays");
+            Check.Eq(1, after.PlayerCount, "room keeps exactly the active player");
+        }
+        finally
+        {
+            active.Stop();
+            silent.Stop();
+            server.Stop();
+        }
+    }
+
+    // ------------------------------------------------------------- plumbing
+
+    /// <summary>
+    /// Microsoft.Data.Sqlite needs libe_sqlite3.so. When the build output sits
+    /// on a noexec mount (this repo lives on /sdcard), the runtime cannot
+    /// dlopen it. Copy the shipped native library to the temp dir, which is
+    /// executable, and point the SQLite P/Invoke at the copy.
+    /// </summary>
+    private static void EnableSqliteFromNoExecStorage()
+    {
+        string runtimes = Path.Combine(AppContext.BaseDirectory, "runtimes");
+        if (!Directory.Exists(runtimes)) return;
+
+        // The package ships every RID: pick the one that matches this process
+        // and actually dlopens, because a wrong-arch ELF fails to load too.
+        string rid = RuntimeInformation.RuntimeIdentifier;
+        string arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        List<string> candidates = Directory.EnumerateFiles(runtimes, "libe_sqlite3.so", SearchOption.AllDirectories)
+            .OrderByDescending(p => p.Contains("/" + rid + "/", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.Contains("musl", StringComparison.OrdinalIgnoreCase) && p.Contains("/linux-", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.Contains("linux-" + arch, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        string dir = Path.Combine(Path.GetTempPath(), "vlalstrike-native");
+        string target = Path.Combine(dir, "libe_sqlite3.so");
+        string? chosen = null;
+        foreach (string candidate in candidates)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                File.Copy(candidate, target, overwrite: true);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                                                 UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                                                 UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+                NativeLibrary.Load(target); // proves the copy is executable before trusting it
+                chosen = target;
+                break;
+            }
+            catch
+            {
+                // try the next RID; non-exec temp dirs and wrong arches land here
+            }
+        }
+        if (chosen == null) return; // default resolution (output is on an exec fs)
+
+        try
+        {
+            Assembly provider = Assembly.Load("SQLitePCLRaw.provider.e_sqlite3");
+            NativeLibrary.SetDllImportResolver(provider, (name, _, _) =>
+                name.Contains("e_sqlite3", StringComparison.OrdinalIgnoreCase)
+                    ? NativeLibrary.Load(chosen)
+                    : IntPtr.Zero);
+        }
+        catch (InvalidOperationException)
+        {
+            // resolver already installed by the host
+        }
+    }
+
+    private static string FindRepoRoot()
+    {
+        string? dir = AppContext.BaseDirectory;
+        for (int i = 0; i < 8 && dir != null; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "server", "VlalStrike.Server.csproj")))
+                return Path.GetFullPath(dir);
+            dir = Path.GetDirectoryName(dir);
+        }
+        throw new DirectoryNotFoundException("repo root (server/VlalStrike.Server.csproj) not found above " + AppContext.BaseDirectory);
+    }
+    private static int FreeUdpPort()
+    {
+        using UdpClient probe = new(new IPEndPoint(IPAddress.Loopback, 0));
+        return ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+    }
+
+    internal static int FreePort() => FreeUdpPort();
+}
+
+internal sealed class CheckException(string message) : Exception(message);
+
+internal static class Check
+{
+    public static void True(bool condition, string what)
+    {
+        if (!condition) throw new CheckException(what);
+    }
+
+    public static void Eq<T>(T expected, T actual, string what)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new CheckException($"{what}: expected {expected}, got {actual}");
+    }
+}
+
+/// <summary>
+/// One loopback LiteNetLib connection, used only to obtain a real NetPeer:
+/// Room broadcasts with peer.Send, and NetPeer cannot be faked outside
+/// LiteNetLib. All gameplay calls still go straight to Room, with a synthetic
+/// clock, so cooldown/reload/respawn tests are deterministic and instant.
+/// </summary>
+internal sealed class LoopbackPeer : IDisposable
+{
+    private readonly NetManager _server;
+    private readonly NetManager _client;
+    private readonly EventBasedNetListener _listener = new();
+    private readonly EventBasedNetListener _clientListener = new();
+
+    public NetPeer Peer { get; private set; } = null!;
+
+    public LoopbackPeer()
+    {
+        int port = Program.FreePort();
+        _listener.ConnectionRequestEvent += request => request.AcceptIfKey(Protocol.ConnectionKey);
+        _listener.PeerConnectedEvent += peer => Peer = peer;
+
+        _server = new NetManager(_listener) { UpdateTime = 15, AutoRecycle = true };
+        if (!_server.Start(port))
+            throw new Exception("cannot bind loopback udp port " + port);
+
+        _client = new NetManager(_clientListener) { UpdateTime = 15, AutoRecycle = true };
+        _client.Start();
+        _client.Connect("127.0.0.1", port, Protocol.ConnectionKey);
+
+        float deadline = Time();
+        while (Peer == null && Time() - deadline < 3f)
+        {
+            _server.PollEvents();
+            _client.PollEvents();
+            Thread.Sleep(5);
+        }
+        if (Peer == null) throw new Exception("loopback peer did not connect");
+    }
+
+    public void Pump()
+    {
+        _server.PollEvents();
+        _client.PollEvents();
+    }
+
+    public void Dispose()
+    {
+        _client.Stop();
+        _server.Stop();
+    }
+
+    private static float Time() => (float)Environment.TickCount64 / 1000f;
+}
+
+/// <summary>Single-player TDM room with a controllable clock.</summary>
+internal sealed class Arena : IDisposable
+{
+    private readonly LoopbackPeer _net;
+    public readonly Room Room;
+    public readonly Player P;
+    public float Now = 100f;
+
+    public Arena()
+    {
+        _net = new LoopbackPeer();
+        Room = new Room(1, "test", "", GameMode.Tdm, Program.TestMap, 16, 0f, Program.TestDb,
+            new[] { Program.TestMap });
+        P = new Player { Id = 1, Peer = _net.Peer, Name = "tester" };
+        Room.AddPlayer(P, Now); // starts the TDM round and respawns
+        _net.Pump();
+    }
+
+    public void Step(float seconds, float dt = 0f)
+    {
+        Now += seconds;
+        Room.Tick(Now, dt);
+        _net.Pump();
+    }
+
+    /// <summary>Hold the trigger like a real client: buttons arrive every tick.</summary>
+    public void HoldFire(float seconds, float step)
+    {
+        int ticks = Math.Max(1, (int)MathF.Ceiling(seconds / step));
+        for (int i = 0; i < ticks; i++)
+        {
+            P.Buttons |= Protocol.BtnFire;
+            Now += step;
+            Room.Tick(Now, 0f);
+            _net.Pump();
+        }
+    }
+
+    public void Dispose() => _net.Dispose();
+}
+
+/// <summary>Real LiteNetLib client speaking the wire protocol to NetServer.</summary>
+internal sealed class TestClient : IDisposable
+{
+    private readonly EventBasedNetListener _listener = new();
+    private readonly NetManager _net;
+    private readonly NetServer _server;
+    private readonly Queue<byte[]> _inbox = new();
+    public NetPeer? Peer { get; private set; }
+    public int PlayerId { get; private set; }
+    private readonly string _token;
+
+    public TestClient(int port, NetServer server, string name)
+    {
+        _server = server;
+        _token = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("vlalstrike-test:" + name))).ToLowerInvariant();
+        _listener.PeerConnectedEvent += peer => Peer = peer;
+        _listener.NetworkReceiveEvent += (_, reader, _, _) =>
+        {
+            byte[] data = reader.GetRemainingBytes();
+            if (data.Length > 0) _inbox.Enqueue(data);
+        };
+        _net = new NetManager(_listener) { UpdateTime = 15, AutoRecycle = true, ReconnectDelay = 500 };
+        _net.Start();
+        _net.Connect("127.0.0.1", port, Protocol.ConnectionKey);
+    }
+
+    public void WaitConnected()
+    {
+        float start = _server.Now;
+        while (Peer == null)
+        {
+            Pump();
+            if (_server.Now - start > 5f) throw new CheckException("client did not connect");
+            Thread.Sleep(10);
+        }
+        PumpFor(0.1f);
+    }
+
+    public void Pump()
+    {
+        _server.Poll();
+        _net.PollEvents();
+    }
+
+    public void PumpFor(float seconds)
+    {
+        float start = _server.Now;
+        while (_server.Now - start < seconds)
+        {
+            Pump();
+            Thread.Sleep(10);
+        }
+    }
+
+    public void Send(NetDataWriter w) => Peer!.Send(w, DeliveryMethod.ReliableOrdered);
+
+    public void Hello()
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CHello);
+        w.Put(Protocol.Version);
+        w.Put(_token);
+        Send(w);
+    }
+
+    public void SetName()
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CSetName);
+        w.Put("tst" + _token[..8]);
+        Send(w);
+    }
+
+    public (int RoomId, int PlayerId) CreateRoom()
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CCreateRoom);
+        w.Put("TestArena");
+        w.Put("");
+        w.Put((byte)GameMode.Tdm);
+        w.Put("Bust");
+        w.Put((byte)8);
+        Send(w);
+        return WaitJoinOk();
+    }
+
+    public (int RoomId, int PlayerId) Join(int roomId)
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CJoinRoom);
+        w.Put(roomId);
+        w.Put("");
+        Send(w);
+        return WaitJoinOk();
+    }
+
+    public void Ping()
+    {
+        NetDataWriter w = new();
+        w.Put(Protocol.CPing);
+        w.Put(0f);
+        Send(w);
+    }
+
+    public void Stop() => _net.Stop();
+
+    public void Dispose() => _net.Stop();
+
+    private (int RoomId, int PlayerId) WaitJoinOk()
+    {
+        float start = Time();
+        while (Time() - start < 5f)
+        {
+            Pump();
+            while (_inbox.Count > 0)
+            {
+                NetDataReader r = new(_inbox.Dequeue());
+                if (r.AvailableBytes < 1) continue;
+                byte type = r.GetByte();
+                if (type == Protocol.SJoinDeny)
+                    throw new CheckException("server denied the join: " + r.GetString());
+                if (type != Protocol.SJoinOk) continue;
+                int playerId = r.GetUShort();
+                int roomId = r.GetInt();
+                PlayerId = playerId;
+                return (roomId, playerId);
+            }
+            Thread.Sleep(10);
+        }
+        throw new CheckException("no SJoinOk from the server");
+    }
+
+    private static float Time() => (float)Environment.TickCount64 / 1000f;
+}
