@@ -17,6 +17,7 @@ public sealed class Bvh
     private readonly Tri[] _tris;
     private readonly int[] _order;
     private readonly Shape[] _shapes;
+    private readonly bool[] _twoSided;
     private Node[] _nodes = new Node[64];
     private int _nodeCount;
 
@@ -29,14 +30,24 @@ public sealed class Bvh
     /// </summary>
     public bool CullBackfaces;
 
-    public Bvh(Tri[] tris) : this(tris, Array.Empty<Shape>())
+    public Bvh(Tri[] tris) : this(tris, Array.Empty<Shape>(), Array.Empty<bool>())
     {
     }
 
-    public Bvh(Tri[] tris, Shape[] shapes)
+    public Bvh(Tri[] tris, Shape[] shapes) : this(tris, shapes, Array.Empty<bool>())
+    {
+    }
+
+    /// <param name="twoSided">
+    /// Per triangle: true means the surface is a solid volume whose outer side
+    /// can face either way (cooked convex hulls), so the back-face cull is
+    /// skipped for it. Empty means no triangle is two-sided.
+    /// </param>
+    public Bvh(Tri[] tris, Shape[] shapes, bool[] twoSided)
     {
         _tris = tris;
         _shapes = shapes ?? Array.Empty<Shape>();
+        _twoSided = twoSided ?? Array.Empty<bool>();
         _order = new int[tris.Length];
         for (int i = 0; i < _order.Length; i++) _order[i] = i;
 
@@ -121,7 +132,7 @@ public sealed class Bvh
                 for (int i = node.Start; i < node.Start + node.Count; i++)
                 {
                     ref Tri t = ref _tris[_order[i]];
-                    if (CullBackfaces && Vector3.Dot(t.Normal, direction) >= 0f) continue;
+                    if (CullBackfaces && !TwoSided(_order[i]) && Vector3.Dot(t.Normal, direction) >= 0f) continue;
                     if (!HitTriangle(origin, direction, t, out float td, out Vector3 n)) continue;
                     if (td >= distance) continue;
                     distance = td;
@@ -206,6 +217,8 @@ public sealed class Bvh
                amin.Y <= bmax.Y && amax.Y >= bmin.Y &&
                amin.Z <= bmax.Z && amax.Z >= bmin.Z;
     }
+
+    private bool TwoSided(int index) => (uint)index < (uint)_twoSided.Length && _twoSided[index];
 
     private static bool HitTriangle(Vector3 origin, Vector3 dir, in Tri t, out float distance, out Vector3 normal)
     {
