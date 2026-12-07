@@ -21,8 +21,14 @@ internal static class Program
 
     private static readonly List<(string Name, Action Body)> Tests = new();
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args.Contains("--dump-weapons"))
+        {
+            WeaponUpgradeTests.Dump();
+            return 0;
+        }
+
         EnableSqliteFromNoExecStorage();
         RepoRoot = FindRepoRoot();
         TempRoot = Path.Combine(Path.GetTempPath(), "vlalstrike-tests-" + Environment.ProcessId);
@@ -100,6 +106,7 @@ internal static class Program
         Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
         MoveTests.Register();
+        WeaponUpgradeTests.Register();
     }
 
     // ---------------------------------------------------------------- ammo
