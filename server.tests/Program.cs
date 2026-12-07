@@ -107,6 +107,7 @@ internal static class Program
         Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
         MoveTests.Register();
+        MovementTests.Register();
         WeaponUpgradeTests.Register();
         Tests.Add(("geometry: Unity collision dumps match their manifest and load through MapStore", GeometryDumpsLoad));
         Tests.Add(("geometry: server BVH replays every Unity ray (hit/miss exact, distance 1 mm)", GeometryRayParity));
@@ -1129,7 +1130,9 @@ internal static class Program
             q.BeginTick();
             for (uint i = 1; i <= 6; i++)
                 q.Enqueue(i, 2, 0f, 1f, 0f, 0f, 0);
-            a.Step(0.2f);
+            // Movement runs on the client's 20 ms step at wall-clock pace, so
+            // the test ticks the room at its real 30 Hz and lets time pass.
+            for (int tick = 0; tick < 6; tick++) a.Step(1f / 30f, 1f / 30f);
 
             Check.Eq(6u, p.LastInputSeq, "the server simulated and acked the last frame");
             Check.True(a.Now - p.LastInputTime < 0.3f, "frames refreshed the input clock");
@@ -1159,7 +1162,7 @@ internal static class Program
             Check.Eq(PlayerInputQueue.MaxPerTick, q.Pending, "the queue accepts only 8 frames per tick");
             Check.Eq(22L, q.DroppedOverRate, "the other 22 frames are counted as over-rate");
 
-            a.Step(0.1f);
+            a.Step(0.1f, 0.1f);
             Check.Eq(8u, p.LastInputSeq, "only 8 frames were simulated");
             Check.Eq(0, q.Pending, "the queue is empty after the tick");
             Vector3 flat = new(p.Position.X - start.X, 0f, p.Position.Z - start.Z);
@@ -1167,7 +1170,7 @@ internal static class Program
             Check.True(flat.Length() < 1.2f, $"8 frames moved {flat.Length():F2} m, more than the server speed allows");
 
             // The 22 dropped frames must never come back on a later tick.
-            a.Step(0.1f);
+            a.Step(0.1f, 0.1f);
             Check.Eq(8u, p.LastInputSeq, "dropped frames never reach the simulation");
         }
         finally
