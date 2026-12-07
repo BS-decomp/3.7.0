@@ -50,6 +50,7 @@ public static class Bot
         public Vector3 MyPos;
         public bool Joined;
         public uint Seq;
+        public float LastInputSentAt;
         public int SnapshotCount;
         public int CreateRoom = -1;
         public int JoinRoom = -1;
@@ -3250,9 +3251,15 @@ public static class Bot
 
             Seq++;
             Inputs++;
+            // v7 CInput: client frame time in 1/60 s. The bot sends at 30 Hz,
+            // so a normal frame is 2 ticks; jitter is clamped to 1..4.
+            float elapsed = LastInputSentAt > 0f ? now - LastInputSentAt : 1f / 30f;
+            LastInputSentAt = now;
+            byte dtTicks = (byte)Math.Clamp((int)MathF.Round(elapsed * 60f), 1, 4);
             NetDataWriter w = new();
             w.Put(Protocol.CInput);
             w.Put(Seq);
+            w.Put(dtTicks);
             w.Put(mx);
             w.Put(mz);
             w.Put(Yaw);

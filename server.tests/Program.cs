@@ -91,6 +91,11 @@ internal static class Program
         Tests.Add(("input queue: move/angles are clamped, non-finite frames rejected", InputQueueSanitizes));
         Tests.Add(("protocol: a v6 client is denied at hello with an update message", ProtocolV6JoinDenied));
         Tests.Add(("protocol: v7 CInput queues, legacy CInput/CPos are dropped and change nothing", WireV7InputAndLegacyPackets));
+        Tests.Add(("sim: queued frames move the player server-side, CPos position is ignored", SimQueuedFramesMovePlayer));
+        Tests.Add(("sim: a 30-frame burst simulates at most 8 frames in one tick", SimBurstCappedAtMaxPerTick));
+        Tests.Add(("sim: frames queued before respawn are not replayed", SimRespawnDropsQueuedFrames));
+        Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
+        Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
     }
 
     // ---------------------------------------------------------------- ammo
@@ -1054,7 +1059,6 @@ internal static class Program
             client.Send(legacyPos);
 
             client.PumpFor(0.3f);
-            server.Tick(server.Now, 1f / 30f);
 
             PlayerInputQueue? queue = PlayerInputs.Find(playerId);
             Check.True(queue != null, "v7 player gets an input queue");
@@ -1066,14 +1070,213 @@ internal static class Program
 
             Room room = server.Rooms.Get(roomId)!;
             Player p = room.Players[playerId];
+
+            // R3.2: the tick drains the queue and simulates the frame.
+            server.Tick(server.Now, 1f / 30f);
+            Check.Eq(0, queue.Pending, "the tick drains the accepted frame");
+            Check.Eq(1u, p.LastInputSeq, "the simulated frame is acked for reconciliation");
+            Check.Near(0.5f, p.MoveX, 0.001f, "the v7 controls drive the server body");
+            Check.Near(-0.25f, p.MoveZ, 0.001f, "the v7 forward axis is applied");
+            Check.True(p.Crouch, "the crouch button is applied by the server");
             Check.True(MathF.Abs(p.Position.X) < 1000f && MathF.Abs(p.Position.Z) < 1000f,
                 "legacy CPos cannot teleport the authoritative body");
-            Check.Eq(0f, p.MoveX, "legacy CPos is not treated as input");
         }
         finally
         {
             client.Stop();
             server.Stop();
+        }
+    }
+
+    // ------------------------------------------------------------------ sim
+
+    /// <summary>Fresh queue for a direct Room test, as NetServer would create.</summary>
+    private static PlayerInputQueue QueueFor(int playerId)
+    {
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(playerId);
+        queue.Reset();
+        return queue;
+    }
+
+    private static void SimQueuedFramesMovePlayer()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        PlayerInputQueue q = QueueFor(p.Id);
+        try
+        {
+            Vector3 start = p.Position;
+
+            // CPos is not a source of truth any more: a 100 m jump is ignored.
+            a.Room.SetPosition(p, start.X + 100f, start.Y, start.Z, 0f, 0f, a.Now);
+            Check.True((p.Position - start).LengthSquared() < 1e-4f, "CPos cannot move a v7 player");
+
+            // Six accepted frames at 30 Hz, walking forward (yaw 0 -> +Z).
+            q.BeginTick();
+            for (uint i = 1; i <= 6; i++)
+                q.Enqueue(i, 2, 0f, 1f, 0f, 0f, 0);
+            a.Step(0.2f);
+
+            Check.Eq(6u, p.LastInputSeq, "the server simulated and acked the last frame");
+            Check.True(a.Now - p.LastInputTime < 0.3f, "frames refreshed the input clock");
+            Vector3 flat = new(p.Position.X - start.X, 0f, p.Position.Z - start.Z);
+            Check.True(flat.Length() > 0.2f, $"queued frames moved the body {flat.Length():F2} m");
+            Check.True(flat.Length() < 2f, "6 frames cannot move farther than server speed allows");
+            Check.True(flat.Z > 0.1f && MathF.Abs(flat.X) < 0.1f, "movement follows yaw +Z");
+        }
+        finally
+        {
+            PlayerInputs.Remove(p.Id);
+        }
+    }
+
+    private static void SimBurstCappedAtMaxPerTick()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        PlayerInputQueue q = QueueFor(p.Id);
+        try
+        {
+            Vector3 start = p.Position;
+            q.BeginTick();
+            for (uint i = 1; i <= 30; i++)
+                q.Enqueue(i, 1, 0f, 1f, 0f, 0f, 0);
+
+            Check.Eq(PlayerInputQueue.MaxPerTick, q.Pending, "the queue accepts only 8 frames per tick");
+            Check.Eq(22L, q.DroppedOverRate, "the other 22 frames are counted as over-rate");
+
+            a.Step(0.1f);
+            Check.Eq(8u, p.LastInputSeq, "only 8 frames were simulated");
+            Check.Eq(0, q.Pending, "the queue is empty after the tick");
+            Vector3 flat = new(p.Position.X - start.X, 0f, p.Position.Z - start.Z);
+            Check.True(flat.Length() > 0.05f, "the 8 accepted frames still moved the player");
+            Check.True(flat.Length() < 1.2f, $"8 frames moved {flat.Length():F2} m, more than the server speed allows");
+
+            // The 22 dropped frames must never come back on a later tick.
+            a.Step(0.1f);
+            Check.Eq(8u, p.LastInputSeq, "dropped frames never reach the simulation");
+        }
+        finally
+        {
+            PlayerInputs.Remove(p.Id);
+        }
+    }
+
+    private static void SimRespawnDropsQueuedFrames()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        PlayerInputQueue q = QueueFor(p.Id);
+        try
+        {
+            // Die on server time: the body falls out of the map.
+            p.Position = new Vector3(p.Position.X, a.Room.Map.Min.Y - 100f, p.Position.Z);
+            a.Step(0.02f, 0.02f);
+            Check.True(!p.Alive, "player died for the respawn test");
+
+            q.BeginTick();
+            for (uint i = 1; i <= 4; i++)
+                q.Enqueue(i, 2, 0f, 1f, 0f, 0f, 0);
+            Check.Eq(4, q.Pending, "frames queued while dead wait in the queue");
+
+            a.Step(p.RespawnAt - a.Now + 0.05f, 0.02f);
+            Check.True(p.Alive, "the server respawned the player on its timer");
+            Check.Eq(0, q.Pending, "respawn drops frames queued before it");
+
+            Vector3 spawn = p.Position;
+            a.Step(0.1f);
+            Check.True((p.Position - spawn).LengthSquared() < 0.01f, "queued frames are not replayed after respawn");
+            Check.Eq(0u, p.LastInputSeq, "no stale seq is applied after respawn");
+        }
+        finally
+        {
+            PlayerInputs.Remove(p.Id);
+        }
+    }
+
+    private static void SimDeadBodyDoesNotMove()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        PlayerInputQueue q = QueueFor(p.Id);
+        try
+        {
+            p.Position = new Vector3(p.Position.X, a.Room.Map.Min.Y - 100f, p.Position.Z);
+            a.Step(0.02f, 0.02f);
+            Check.True(!p.Alive, "player died for the dead-body test");
+            Vector3 corpse = p.Position;
+            float respawnAt = p.RespawnAt;
+
+            q.BeginTick();
+            for (uint i = 1; i <= PlayerInputQueue.MaxPerTick; i++)
+                q.Enqueue(i, 4, 1f, 1f, 45f, 0f, (byte)(Protocol.BtnJump | Protocol.BtnFire));
+
+            a.Step(0.2f, 0.02f);
+            Check.True(!p.Alive, "still dead on the server timer");
+            Check.True((p.Position - corpse).LengthSquared() < 1e-6f, "a corpse never moves");
+            Check.Eq(PlayerInputQueue.MaxPerTick, q.Pending, "queued frames are untouched while dead");
+            Check.Eq(respawnAt, p.RespawnAt, "the server respawn timer is unchanged");
+        }
+        finally
+        {
+            PlayerInputs.Remove(p.Id);
+        }
+    }
+
+    private static void SimCorrectionAck()
+    {
+        using Arena a = new();
+        Player p = a.P;
+        PlayerInputQueue q = QueueFor(p.Id);
+        try
+        {
+            q.BeginTick();
+            for (uint i = 1; i <= 3; i++)
+                q.Enqueue(i, 1, 0f, 0f, 30f, 7f, 0);
+            a.Step(0.02f);
+
+            byte[]? packet = null;
+            for (int attempt = 0; attempt < 5 && packet == null; attempt++)
+            {
+                a.Step(0.1f); // each pass passes the 10 Hz correction gate
+                long until = Environment.TickCount64 + 100;
+                while (Environment.TickCount64 < until && packet == null)
+                {
+                    while (a.Net.Received.Count > 0)
+                    {
+                        byte[] data = a.Net.Received.Dequeue();
+                        if (data.Length > 0 && data[0] == Protocol.SCorrect)
+                        {
+                            packet = data;
+                            break;
+                        }
+                    }
+                    if (packet == null)
+                    {
+                        a.Net.Pump();
+                        Thread.Sleep(2);
+                    }
+                }
+            }
+
+            Check.True(packet != null, "the server sent a periodic SCorrect");
+            NetDataReader r = new(packet!);
+            Check.Eq(Protocol.SCorrect, r.GetByte(), "correction packet type");
+            float x = r.GetFloat();
+            float y = r.GetFloat();
+            float z = r.GetFloat();
+            r.GetFloat(); // yaw
+            float pitch = r.GetFloat();
+            uint ack = r.GetUInt();
+            Check.Near(p.Position.X, x, 0.001f, "correction carries the server position");
+            Check.Near(p.Position.Y, y, 0.001f, "correction y");
+            Check.Near(p.Position.Z, z, 0.001f, "correction z");
+            Check.Near(7f, pitch, 0.001f, "correction carries the simulated pitch");
+            Check.Eq(3u, ack, "correction acks the last simulated seq");
+        }
+        finally
+        {
+            PlayerInputs.Remove(p.Id);
         }
     }
 
@@ -1196,12 +1399,19 @@ internal sealed class LoopbackPeer : IDisposable
     private readonly EventBasedNetListener _clientListener = new();
 
     public NetPeer Peer { get; private set; } = null!;
+    /// <summary>Packets the loopback client received (SCorrect and friends).</summary>
+    public readonly Queue<byte[]> Received = new();
 
     public LoopbackPeer()
     {
         int port = Program.FreePort();
         _listener.ConnectionRequestEvent += request => request.AcceptIfKey(Protocol.ConnectionKey);
         _listener.PeerConnectedEvent += peer => Peer = peer;
+        _clientListener.NetworkReceiveEvent += (_, reader, _, _) =>
+        {
+            byte[] data = reader.GetRemainingBytes();
+            if (data.Length > 0) Received.Enqueue(data);
+        };
 
         _server = new NetManager(_listener) { UpdateTime = 15, AutoRecycle = true };
         if (!_server.Start(port))
@@ -1243,6 +1453,7 @@ internal sealed class Arena : IDisposable
     public readonly Room Room;
     public readonly Player P;
     public float Now = 100f;
+    public LoopbackPeer Net => _net;
 
     public Arena(GameMode mode = GameMode.Tdm)
     {
@@ -1250,6 +1461,9 @@ internal sealed class Arena : IDisposable
         Room = new Room(1, "test", "", mode, Program.TestMap, 16, 0f, Program.TestDb,
             new[] { Program.TestMap });
         P = new Player { Id = 1, Peer = _net.Peer, Name = "tester" };
+        // Direct Room harness: no NetServer, no CInput queue. A queue left by
+        // an earlier wire test must not turn this session into a v7 one.
+        PlayerInputs.Remove(P.Id);
         Room.AddPlayer(P, Now); // starts the TDM round and respawns
         _net.Pump();
     }
@@ -1258,6 +1472,7 @@ internal sealed class Arena : IDisposable
     public Player AddDummy(int id)
     {
         Player p = new() { Id = id, Peer = _net.Peer, Name = "dummy" + id };
+        PlayerInputs.Remove(p.Id);
         Room.AddPlayer(p, Now);
         _net.Pump();
         return p;

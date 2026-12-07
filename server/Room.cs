@@ -183,6 +183,8 @@ public sealed class Room
     public float LastActivity { get; private set; }
     public string LastMessage { get; private set; } = "";
     private float _nextPlayersAt;
+    // Per-tick buffer for the v7 input frames (at most 8 per player per tick).
+    private readonly InputFrame[] _inputFrames = new InputFrame[PlayerInputQueue.MaxPerTick];
 
     public Room(int id, string name, string password, GameMode mode, MapData map, int maxPlayers,
         float now, Db db, IReadOnlyList<MapData> rotation)
@@ -358,12 +360,22 @@ public sealed class Room
                 // count as a death. Bots and players stay alive until an
                 // actual enemy, the void or the round timer kills them.
 
-                // A frozen or minimised client sends no CPos: instead of
-                // letting the body hang where the last packet left it, the
-                // server takes it over. Gravity, falling, death and respawn
-                // keep running on server time, so freezing the app is never
-                // a way to become untouchable.
-                if (p.PosDriven && now - p.LastPosTime > InputLostAfter)
+                // A frozen or minimised client sends no input: instead of
+                // letting the body run on the last controls forever, the
+                // server stops the movement. Gravity, falling, death and
+                // respawn keep running on server time, so freezing the app is
+                // never a way to become untouchable.
+                PlayerInputQueue? input = PlayerInputs.Find(p.Id);
+                if (input != null)
+                {
+                    if (now - p.LastInputTime > InputLostAfter)
+                    {
+                        p.MoveX = 0f;
+                        p.MoveZ = 0f;
+                        p.Buttons = 0;
+                    }
+                }
+                else if (p.PosDriven && now - p.LastPosTime > InputLostAfter)
                 {
                     p.PosDriven = false;
                     p.MoveX = 0f;
@@ -371,7 +383,41 @@ public sealed class Room
                     p.Buttons = 0;
                 }
 
-                if (!p.PosDriven) ApplyMovement(p, now, dt);
+                if (input != null)
+                {
+                    // v7: the client only sends controls. Every accepted frame
+                    // is simulated here with the client dt, so position, speed
+                    // and gravity stay server-owned. No frames this tick means
+                    // "keep the last controls" (packet jitter), never a reset.
+                    p.PosDriven = false;
+                    int frames = input.Drain(_inputFrames, PlayerInputQueue.MaxPerTick);
+                    if (frames > 0)
+                    {
+                        for (int i = 0; i < frames; i++)
+                        {
+                            InputFrame frame = _inputFrames[i];
+                            p.MoveX = frame.MoveX;
+                            p.MoveZ = frame.MoveZ;
+                            p.Yaw = frame.Yaw;
+                            p.Pitch = frame.Pitch;
+                            p.Buttons = frame.Buttons;
+                            p.Crouch = (frame.Buttons & Protocol.BtnCrouch) != 0;
+                            p.LastInputSeq = frame.Seq;
+                            p.LastInputTime = now;
+                            ApplyMovement(p, now, frame.Dt);
+                        }
+                    }
+                    else
+                    {
+                        ApplyMovement(p, now, dt);
+                    }
+                }
+                else if (!p.PosDriven)
+                {
+                    // Tests and legacy sessions without a queue keep the old
+                    // server-driven path.
+                    ApplyMovement(p, now, dt);
+                }
 
                 int slot = SlotOf(p);
                 // Crosshair cools down on server time, so a client that never
@@ -385,6 +431,16 @@ public sealed class Room
                 // clears every timer, so a dead or switched player can never
                 // get a free magazine from a stale ReloadEnd.
                 if (p.ReloadEnd[slot] > 0f && now >= p.ReloadEnd[slot]) FinishReload(p, slot);
+
+                // v7 reconciliation: 10 Hz server position and the last input
+                // seq the server really simulated. Unreliable is enough — a
+                // newer correction makes a lost one irrelevant. Bots need no
+                // reconciliation (their body is already server-driven).
+                if (!p.IsBot && now - p.LastCorrectAt >= 0.1f)
+                {
+                    p.LastCorrectAt = now;
+                    SendCorrection(p, DeliveryMethod.Unreliable);
+                }
             }
         }
 
@@ -584,6 +640,8 @@ public sealed class Room
 
     public void Respawn(Player p, float now)
     {
+        // Кадры, накопленные до смерти, не должны проигрываться после спавна.
+        PlayerInputs.Find(p.Id)?.Clear();
         p.Alive = true;
         p.Velocity = Vector3.Zero;
         p.SpawnProtect = now + 2f;
@@ -949,6 +1007,8 @@ public sealed class Room
 
     private void ApplyTeleport(Player p, TeleportTrigger trigger, float now)
     {
+        // Кадры, накопленные до телепорта, относятся к старой точке.
+        PlayerInputs.Find(p.Id)?.Clear();
         p.Position = trigger.To;
         p.Velocity = Vector3.Zero;
         p.Grounded = false;
@@ -1328,6 +1388,9 @@ public sealed class Room
     public void SetPosition(Player p, float x, float y, float z, float yaw, float pitch, float now)
     {
         if (!p.Alive) return;
+        // v7: CPos is legacy. A session with an input queue is simulated from
+        // CInput only, so a late CPos can never become the source of truth.
+        if (PlayerInputs.Find(p.Id) != null) return;
         if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) return;
 
         Vector3 pos = new(x, y, z);
@@ -1386,7 +1449,7 @@ public sealed class Room
         }
     }
 
-    private void SendCorrection(Player p)
+    private void SendCorrection(Player p, DeliveryMethod delivery = DeliveryMethod.ReliableOrdered)
     {
         NetDataWriter w = new();
         w.Put(Protocol.SCorrect);
@@ -1394,9 +1457,11 @@ public sealed class Room
         w.Put(p.Position.Y);
         w.Put(p.Position.Z);
         w.Put(p.Yaw);
-        SendTo(p, w.CopyData(), DeliveryMethod.ReliableOrdered);
+        w.Put(p.Pitch);
+        w.Put(p.LastInputSeq);
+        SendTo(p, w.CopyData(), delivery);
         if (Verbose)
-            Console.WriteLine($"[pos] correct {p.Name}#{p.Id} to=({p.Position.X:F2},{p.Position.Y:F2},{p.Position.Z:F2})");
+            Console.WriteLine($"[pos] correct {p.Name}#{p.Id} to=({p.Position.X:F2},{p.Position.Y:F2},{p.Position.Z:F2}) ack={p.LastInputSeq}");
     }
 
     public void SelectWeapon(Player p, byte slot, int weaponId, int weaponSkinId, float now)
