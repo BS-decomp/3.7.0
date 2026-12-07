@@ -65,6 +65,9 @@ internal static class Program
         return failed == 0 ? 0 : 1;
     }
 
+    /// <summary>Регистрация теста из другого файла (MoveSimTests).</summary>
+    internal static void AddTest((string Name, Action Body) test) => Tests.Add(test);
+
     private static void Register()
     {
         Tests.Add(("ammo: spawn loadout matches the weapon table", AmmoSpawnLoadout));
@@ -96,6 +99,7 @@ internal static class Program
         Tests.Add(("sim: frames queued before respawn are not replayed", SimRespawnDropsQueuedFrames));
         Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
+        MoveTests.Register();
     }
 
     // ---------------------------------------------------------------- ammo
