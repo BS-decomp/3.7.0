@@ -56,11 +56,26 @@ public sealed class NavMesh
         public float Height;
     }
 
+    /// <summary>Какой узел считается пригодной точкой маршрута. Узлы без
+    /// линков появляются в узких местах (щель 1 м в Office) и раньше
+    /// выигрывали «ближайший», оставляя бота без маршрута вообще.</summary>
+    public enum NodeFilter
+    {
+        Any = 0,
+        /// <summary>Есть куда выйти — годится как старт.</summary>
+        Outgoing = 1,
+        /// <summary>Есть вход или выход — годится как цель.</summary>
+        Connected = 2,
+    }
+
     public Node[] Nodes = Array.Empty<Node>();
     public CampSpot[] Camps = Array.Empty<CampSpot>();
 
     private readonly Dictionary<(int X, int Z), List<int>> _byXZ = new();
     private Dictionary<long, List<int>>? _grid;
+    // Входящие линки: узел с 0 исходящих (например площадка телепорта или
+    // верх шахты) всё равно достижим, и как цель он годится.
+    private int[]? _inDeg;
     private int[]? _comp;
     private const float GridCell = 3.0f;
     private float[] _g = Array.Empty<float>();
@@ -71,13 +86,34 @@ public sealed class NavMesh
     private int _query;
     private MapData? _map;
 
+    // Конденсация графа: направленный DAG из SCC. Проверка «один SCC» на
+    // двоих ложно отбрасывала маршруты вниз по уровню, потому что drop-линки
+    // односторонние (на Skyline 12 237 меж-SCC рёбер). Вместо этого храним
+    // достижимость компонент: _reachAll для небольших карт, ленивый кэш для
+    // больших (битсет на компонент = компонент/8 байт, память копеечная).
+    private int _compCount;
+    private int[]? _compStart;
+    private int[]? _compAdj;
+    private int[][]? _reachAll;
+    private Dictionary<int, int[]>? _reachLazy;
+    private int[] _reachMark = Array.Empty<int>();
+    private int[] _reachStack = Array.Empty<int>();
+    private int _reachTick;
+    private const int EagerReachComps = 768;
+    private const int ReachCacheLimit = 256;
+
     private const float Step = 0.65f;
-    private const float AgentRadius = 0.42f;
-    private const float MaxStepUp = 0.30f;
+    // Капсула игрока — 0.35 м. При 0.42 узкие climb-шахты (0.44 м) не
+    // проходили вокселизацию, подъём срывался и бот падал вниз по кругу.
+    private const float AgentRadius = 0.36f;
+    // Серверная коллизия перекатывает капсулу через ступень до её радиуса
+    // (0.36 м). Пандусы Office (у = 1 м на 2 м) дают между узлами 0.33 м —
+    // при пороге 0.30 они считались стеной, и весь этаж отрезало.
+    private const float MaxStepUp = 0.35f;
     private const float MaxJumpUp = 1.38f;
     private const float MaxJumpDist = 2.7f;
     private const float MaxDrop = 6f;
-    private const int CacheVersion = 11;
+    private const int CacheVersion = 14;
     private const string CacheMagic = "VLNAV006";
 
     /// <summary>
@@ -247,13 +283,25 @@ public sealed class NavMesh
                     (int, int, int) key = (ix, iz, iy);
                     if (index.ContainsKey(key)) continue;
 
+                    // TryFit сдвигает капсулу из стены. Раньше координаты
+                    // сдвига выбрасывались и узел оставался в 0.1 м от стены:
+                    // он проходил проверку пола, но ни с кем не связывался.
+                    // В узком коридоре Office (1 м) такие узлы были единственными
+                    // ближайшими — бот получал старт без линков. Берём позицию
+                    // после сдвига и проверяем пол уже под ней.
                     Vector3 pos = new(x, y + 0.02f, z);
                     if (!Collision.TryFit(map, ref pos, cache, 0.30f, AgentRadius)) continue;
                     if (!map.TryGroundHeight(pos, 0.12f, 0.5f, out float ground)) continue;
                     if (MathF.Abs(ground - y) > 0.26f) continue;
 
-                    index[key] = nodes.Count;
-                    nodes.Add(new Node { Pos = new Vector3(x, ground + 0.02f, z) });
+                    int rx = (int)MathF.Round(pos.X / Step);
+                    int rz = (int)MathF.Round(pos.Z / Step);
+                    int ry = (int)MathF.Round(ground / 0.40f);
+                    (int, int, int) rkey = (rx, rz, ry);
+                    if (index.ContainsKey(rkey)) continue;
+
+                    index[rkey] = nodes.Count;
+                    nodes.Add(new Node { Pos = new Vector3(pos.X, ground + 0.02f, pos.Z) });
                 }
             }
         }
@@ -274,8 +322,14 @@ public sealed class NavMesh
             if (!map.TryGroundHeight(pos, 0.12f, 0.5f, out float ground)) continue;
             if (MathF.Abs(ground - center.Y) > 0.26f) continue;
 
-            index[key] = nodes.Count;
-            nodes.Add(new Node { Pos = new Vector3(center.X, ground + 0.02f, center.Z) });
+            int rx = (int)MathF.Round(pos.X / Step);
+            int rz = (int)MathF.Round(pos.Z / Step);
+            int ry = (int)MathF.Round(ground / 0.40f);
+            (int, int, int) rkey = (rx, rz, ry);
+            if (index.ContainsKey(rkey)) continue;
+
+            index[rkey] = nodes.Count;
+            nodes.Add(new Node { Pos = new Vector3(pos.X, ground + 0.02f, pos.Z) });
         }
         nav.Nodes = nodes.ToArray();
 
@@ -314,7 +368,22 @@ public sealed class NavMesh
 
                         float hd = MathF.Sqrt(hd2);
                         float dy = b.Pos.Y - a.Pos.Y;
-                        if (dy > MaxJumpUp || dy < -MaxDrop) continue;
+                        if (dy < -MaxDrop) continue;
+
+                        if (dy > MaxJumpUp)
+                        {
+                            // b выше, чем можно запрыгнуть. Раньше пара просто
+                            // отбрасывалась, но спуск сверху вниз должен
+                            // работать: из-за порядка треугольников нижний
+                            // узел часто получал меньший индекс, и drop-линк
+                            // в бассейн Pool не создавался вообще.
+                            if (-dy <= MaxDrop && DropClear(map, b.Pos, a.Pos, hd))
+                            {
+                                float dropCost = hd + MathF.Abs(dy) * 0.40f + 0.5f;
+                                b.Links.Add(new Link(i, LinkKind.Drop, dropCost));
+                            }
+                            continue;
+                        }
 
                         bool ground = GroundContinuous(map, a.Pos, b.Pos, cache);
                         bool walk = ground && dy <= MaxStepUp && dy >= -0.55f;
@@ -372,6 +441,9 @@ public sealed class NavMesh
         }
 
         AddSpecialLinks(map, nav);
+        // Достижимость компонент нужна и кемпам (запрет недостижимых от
+        // спавна), и FindPath. Строится один раз при сборке навмеша.
+        nav.EnsureReachability();
         nav.Camps = MineCamps(map, nav);
         int teleportLinks = 0, climbLinks = 0;
         foreach (Node node in nav.Nodes)
@@ -382,7 +454,7 @@ public sealed class NavMesh
                 else if (link.Kind == LinkKind.Climb) climbLinks++;
             }
         }
-        Console.WriteLine($"nav build {map.Name}: {nav.Nodes.Length} nodes, {teleportLinks} teleport links, {climbLinks} climb links, {nav.Camps.Length} camps");
+        Console.WriteLine($"nav build {map.Name}: {nav.Nodes.Length} nodes, {teleportLinks} teleport links, {climbLinks} climb links, {nav.Camps.Length} camps, {nav._compCount} comps");
         if (nav.Camps.Length > 0)
         {
             NavMesh.CampSpot top = nav.Camps[0];
@@ -428,71 +500,94 @@ public sealed class NavMesh
             foreach (Link link in nodes[i].Links) Union(i, link.To);
         int[] compSize = new int[nodes.Length];
         for (int i = 0; i < nodes.Length; i++) compSize[Find(i)]++;
-        int minComp = 200;
+        int mainSize = 0;
+        for (int i = 0; i < nodes.Length; i++) if (compSize[i] > mainSize) mainSize = compSize[i];
+        // Кемп обязан стоять на главной навмеш-сети. На Skyline изолированный
+        // «остров» из 366 узлов (x≈−47) проходил старый порог 200, и вся
+        // пачка спавнилась на гребне, куда нет маршрута. Теперь порог — не
+        // меньше половины главного компонента.
+        int minComp = Math.Max(200, mainSize / 2);
+        // Кемп, до которого нельзя дойти от спавна, бесполезен: бот упрётся
+        // в стену у основания. Достижимость считается по направленным линкам.
+        int[]? spawnReach = BuildSpawnReach(map, nav);
 
         int stride = nodes.Length > 9000 ? 3 : nodes.Length > 5000 ? 2 : 1;
         int cellRadius = (int)MathF.Ceiling(9f / Step);
         List<CampSpot> candidates = new(nodes.Length / stride + 8);
 
-        for (int i = 0; i < nodes.Length; i += stride)
+        // Строгие фильтры (главный компонент + достижимость от спавна) на
+        // фрагментированной карте могут выкосить всё: Office/Pool оставались
+        // без кемпов вовсе. Поэтому три прохода: строгий, без достижимости,
+        // затем с ослабленным порогом компонента — но только если строгий
+        // не дал достаточного выбора.
+        for (int pass = 0; ; pass++)
         {
-            if (compSize[Find(i)] < minComp) continue;
-            Vector3 pos = nodes[i].Pos;
-            int degree = 0;
-            foreach (Link link in nodes[i].Links)
-                if (link.Kind != LinkKind.Teleport && link.Kind != LinkKind.Climb) degree++;
-            if (degree < 2 || degree > 11) continue;
-
-            Vector3 eye = pos + new Vector3(0f, 1.15f, 0f);
-            int cover = 0, open = 0;
-            for (int d = 0; d < 12; d++)
+            for (int i = 0; i < nodes.Length; i += stride)
             {
-                float a = d * (MathF.PI / 6f);
-                Vector3 dir = new(MathF.Sin(a), 0f, MathF.Cos(a));
-                if (map.Bvh.Raycast(eye, dir, 16f, out float hit, out _))
-                {
-                    if (hit < 4.5f) cover++;
-                }
-                else open++;
-            }
+                if (compSize[Find(i)] < minComp) continue;
+                if (spawnReach != null && !BitHas(spawnReach, nav.ComponentOf(i))) continue;
+                Vector3 pos = nodes[i].Pos;
+                int degree = 0;
+                foreach (Link link in nodes[i].Links)
+                    if (link.Kind == LinkKind.Walk) degree++;
+                if (degree < 2 || degree > 11) continue;
 
-            int cx = (int)MathF.Round(pos.X / Step);
-            int cz = (int)MathF.Round(pos.Z / Step);
-            float sumY = 0f;
-            int nearby = 0, space = 0;
-            for (int dx = -cellRadius; dx <= cellRadius; dx++)
-            {
-                for (int dz = -cellRadius; dz <= cellRadius; dz++)
+                Vector3 eye = pos + new Vector3(0f, 1.15f, 0f);
+                int cover = 0, open = 0;
+                for (int d = 0; d < 12; d++)
                 {
-                    if (!nav._byXZ.TryGetValue((cx + dx, cz + dz), out List<int>? list)) continue;
-                    foreach (int j in list)
+                    float a = d * (MathF.PI / 6f);
+                    Vector3 dir = new(MathF.Sin(a), 0f, MathF.Cos(a));
+                    if (map.Bvh.Raycast(eye, dir, 16f, out float hit, out _))
                     {
-                        if (j == i) continue;
-                        Vector3 q = nodes[j].Pos;
-                        float ddx = q.X - pos.X, ddz = q.Z - pos.Z;
-                        float hd2 = ddx * ddx + ddz * ddz;
-                        if (hd2 > 81f) continue;
-                        sumY += q.Y;
-                        nearby++;
-                        if (hd2 <= 6.25f && MathF.Abs(q.Y - pos.Y) < 1.2f) space++;
+                        if (hit < 4.5f) cover++;
+                    }
+                    else open++;
+                }
+
+                int cx = (int)MathF.Round(pos.X / Step);
+                int cz = (int)MathF.Round(pos.Z / Step);
+                float sumY = 0f;
+                int nearby = 0, space = 0;
+                for (int dx = -cellRadius; dx <= cellRadius; dx++)
+                {
+                    for (int dz = -cellRadius; dz <= cellRadius; dz++)
+                    {
+                        if (!nav._byXZ.TryGetValue((cx + dx, cz + dz), out List<int>? list)) continue;
+                        foreach (int j in list)
+                        {
+                            if (j == i) continue;
+                            Vector3 q = nodes[j].Pos;
+                            float ddx = q.X - pos.X, ddz = q.Z - pos.Z;
+                            float hd2 = ddx * ddx + ddz * ddz;
+                            if (hd2 > 81f) continue;
+                            sumY += q.Y;
+                            nearby++;
+                            if (hd2 <= 6.25f && MathF.Abs(q.Y - pos.Y) < 1.2f) space++;
+                        }
                     }
                 }
+
+                float height = nearby > 0 ? pos.Y - sumY / nearby : 0f;
+                float coverFrac = cover / 12f;
+                float openFrac = open / 12f;
+
+                float coverScore = 4.5f * MathF.Exp(-MathF.Pow((coverFrac - 0.30f) / 0.18f, 2f));
+                float openScore = 3.0f * Math.Clamp((openFrac - 0.22f) / 0.55f, 0f, 1f);
+                float heightScore = Math.Clamp(height, -3f, 10f) * 1.1f;
+                float chokeScore = degree <= 2 ? 2.5f : degree <= 4 ? 1.2f : degree <= 6 ? 0f : -2f;
+                float spaceScore = space >= 2 ? (space <= 14 ? 1.5f : 0.4f) : -1.2f;
+                float shapePenalty = coverFrac > 0.75f ? -2.5f : 0f;
+                float exposedPenalty = coverFrac < 0.12f ? -2.0f : 0f;
+                float score = coverScore + openScore + heightScore + chokeScore + spaceScore + shapePenalty + exposedPenalty;
+
+                candidates.Add(new CampSpot { Node = i, Score = score, Cover = coverFrac, Open = openFrac, Height = height });
             }
 
-            float height = nearby > 0 ? pos.Y - sumY / nearby : 0f;
-            float coverFrac = cover / 12f;
-            float openFrac = open / 12f;
-
-            float coverScore = 4.5f * MathF.Exp(-MathF.Pow((coverFrac - 0.30f) / 0.18f, 2f));
-            float openScore = 3.0f * Math.Clamp((openFrac - 0.22f) / 0.55f, 0f, 1f);
-            float heightScore = Math.Clamp(height, -3f, 10f) * 1.1f;
-            float chokeScore = degree <= 2 ? 2.5f : degree <= 4 ? 1.2f : degree <= 6 ? 0f : -2f;
-            float spaceScore = space >= 2 ? (space <= 14 ? 1.5f : 0.4f) : -1.2f;
-            float shapePenalty = coverFrac > 0.75f ? -2.5f : 0f;
-            float exposedPenalty = coverFrac < 0.12f ? -2.0f : 0f;
-            float score = coverScore + openScore + heightScore + chokeScore + spaceScore + shapePenalty + exposedPenalty;
-
-            candidates.Add(new CampSpot { Node = i, Score = score, Cover = coverFrac, Open = openFrac, Height = height });
+            if (candidates.Count >= 24 || pass >= 2) break;
+            if (spawnReach != null) spawnReach = null;
+            else minComp = Math.Min(minComp, 200);
+            candidates.Clear();
         }
 
         candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
@@ -517,6 +612,34 @@ public sealed class NavMesh
             if (picked.Count >= 64) break;
         }
         return picked.ToArray();
+    }
+
+    /// <summary>Компоненты, достижимые от любого спавна карты (битсет).
+    /// Спавн может стоять в комнате без узлов (лифт), поэтому берём
+    /// ближайший узел с запасом. null — проверить нельзя, фильтр не режем.</summary>
+    private static int[]? BuildSpawnReach(MapData map, NavMesh nav)
+    {
+        if (map.Spawns.Length == 0) return null;
+        List<int> seeds = new();
+        foreach (SpawnPoint sp in map.Spawns)
+        {
+            // Сначала близко — так узел точно в той же комнате; если навмеша
+            // рядом нет (лифт/триггер), берём с запасом.
+            int node = nav.NearestNode(sp.Position, 6f, 4f, NodeFilter.Outgoing);
+            if (node < 0) node = nav.NearestNode(sp.Position, 12f, 8f, NodeFilter.Outgoing);
+            if (node < 0) node = nav.NearestNode(sp.Position, 6f, 4f);
+            if (node >= 0) seeds.Add(node);
+        }
+        if (seeds.Count == 0) return null;
+        nav.EnsureReachability();
+        if (nav._compCount <= 0) return null;
+        int[] union = new int[(nav._compCount + 31) >> 5];
+        foreach (int seed in seeds)
+        {
+            int[] bits = nav.ReachBits(nav._comp![seed]);
+            for (int w = 0; w < union.Length; w++) union[w] |= bits[w];
+        }
+        return union;
     }
 
     /// <summary>
@@ -574,6 +697,8 @@ public sealed class NavMesh
                     float dz = nb.Pos.Z - na.Pos.Z;
                     float hd = MathF.Sqrt(dx * dx + dz * dz);
                     if (hd > 3.0f) continue;
+                    // Climb — это free-fly объём: линк намеренно не ограничен
+                    // MaxJumpUp/MaxJumpDist, иначе высокие шахты недостижимы.
                     float cost = MathF.Abs(dy) * 1.8f + hd + 0.8f;
                     AddLink(na, inside[b], LinkKind.Climb, cost, c);
                     AddLink(nb, inside[a], LinkKind.Climb, cost, c);
@@ -603,7 +728,10 @@ public sealed class NavMesh
             // The margin used by Contains can pull surface nodes into the
             // box; if the lowest "inside" node is already near the top, the
             // shaft has no bottom node and we need the floor underneath it.
-            if (takeoff < 0 || nav.Nodes[takeoff].Pos.Y > cl.Box.Min.Y + 1.0f)
+            // Сравнивать надо с верхом объёма: у высоких шахт Playground
+            // (box -3.5..3.5) узел на полу y=0 — это низ, а старый порог
+            // Min.Y+1 считал его верхом и искал пол ниже дна шахты.
+            if (takeoff < 0 || nav.Nodes[takeoff].Pos.Y > cl.Box.Max.Y - 1.0f)
                 takeoff = FindNodeBelow(nav, center, cl.Box, 3.0f, 2.5f);
             if (takeoff >= 0)
             {
@@ -643,8 +771,11 @@ public sealed class NavMesh
             float dz = p.Z - center.Z;
             float hd = MathF.Sqrt(dx * dx + dz * dz);
             if (hd > maxDistance) continue;
-            if (nav.Nodes[i].Links.Count == 0) continue;
             float score = hd + (box.Min.Y - p.Y) * 1.2f;
+            // Узкое горло шахты (0.44 м) часто оставляет нижний узел без
+            // обычных линков: его соединит сам climb-линк. Такой узел не
+            // отбрасываем, а штрафуем — иначе подъём вообще не начинается.
+            if (nav.Nodes[i].Links.Count == 0) score += 2.0f;
             if (score < bestScore)
             {
                 bestScore = score;
@@ -683,34 +814,44 @@ public sealed class NavMesh
 
     private static int FindNodeNear(NavMesh nav, Vector3 pos, float maxDistance, float maxHeight, TriggerBox exclude)
     {
-        int best = -1, bestAny = -1;
-        float bestScore = float.MaxValue, bestAnyScore = float.MaxValue;
-        for (int i = 0; i < nav.Nodes.Length; i++)
-        {
-            Vector3 p = nav.Nodes[i].Pos;
-            if (exclude.Contains(p, 0.35f)) continue;
-            float dy = MathF.Abs(p.Y - pos.Y);
-            if (dy > maxHeight) continue;
-            float dx = p.X - pos.X;
-            float dz = p.Z - pos.Z;
-            float hd = MathF.Sqrt(dx * dx + dz * dz);
-            if (hd > maxDistance) continue;
-            float score = hd + dy * 2.0f;
-            if (score < bestAnyScore)
-            {
-                bestAnyScore = score;
-                bestAny = i;
-            }
-            if (nav.Nodes[i].Links.Count > 0 && score < bestScore)
-            {
-                bestScore = score;
-                best = i;
-            }
-        }
         // A trigger often points at a decorative sliver with no walkable
         // neighbours. Landing there would strand the bot, so prefer a
-        // connected node and fall back to the isolated one only if needed.
-        return best >= 0 ? best : bestAny;
+        // connected node, widening the search before giving up: телепорт
+        // Turbine целился в узел без линков, и бот застревал на выходе.
+        int bestAny = -1;
+        float bestAnyScore = float.MaxValue;
+        for (int pass = 0; pass < 3; pass++)
+        {
+            float reach = pass switch { 0 => 1.0f, 1 => 1.8f, _ => 2.8f };
+            float maxDist = maxDistance * reach;
+            float maxH = maxHeight * reach;
+            int best = -1;
+            float bestScore = float.MaxValue;
+            for (int i = 0; i < nav.Nodes.Length; i++)
+            {
+                Vector3 p = nav.Nodes[i].Pos;
+                if (exclude.Contains(p, 0.35f)) continue;
+                float dy = MathF.Abs(p.Y - pos.Y);
+                if (dy > maxH) continue;
+                float dx = p.X - pos.X;
+                float dz = p.Z - pos.Z;
+                float hd = MathF.Sqrt(dx * dx + dz * dz);
+                if (hd > maxDist) continue;
+                float score = hd + dy * 2.0f;
+                if (bestAny < 0 && score < bestAnyScore)
+                {
+                    bestAnyScore = score;
+                    bestAny = i;
+                }
+                if (nav.Nodes[i].Links.Count > 0 && score < bestScore)
+                {
+                    bestScore = score;
+                    best = i;
+                }
+            }
+            if (best >= 0) return best;
+        }
+        return bestAny;
     }
 
     private static int NearestNodeToBox(NavMesh nav, TriggerBox box, float maxDistance)
@@ -733,20 +874,32 @@ public sealed class NavMesh
         return bestScore <= maxDistance ? best : -1;
     }
 
+    public bool FindPath(Vector3 from, Vector3 to, List<Vector3> path, List<bool> jumps, List<byte>? kinds = null)
+        => FindPath(from, to, path, jumps, kinds, out _);
+
     /// <summary>
     /// Finds a route to a point. Start and goal nodes are chosen with a height
     /// penalty so a player standing on a platform is not replaced by the floor
     /// directly underneath it.
+    /// <para>nearest = маршрут закончился в ближайшей достижимой к цели точке,
+    /// потому что сама цель недостижима (односторонний дроп, другой остров).</para>
     /// </summary>
-    public bool FindPath(Vector3 from, Vector3 to, List<Vector3> path, List<bool> jumps, List<byte>? kinds = null)
+    public bool FindPath(Vector3 from, Vector3 to, List<Vector3> path, List<bool> jumps, List<byte>? kinds, out bool nearest)
     {
         path.Clear();
         jumps.Clear();
         kinds?.Clear();
+        nearest = false;
         if (Nodes.Length == 0) return false;
 
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        List<int> starts = NearestNodes(from, 4.5f, 2.8f, 2);
+        // Старт и цель ищем среди связанных узлов. В узких проходах
+        // вокселизация оставляет узлы без линков (щель 1 м у ящика Office):
+        // они ближе всех, но за них нельзя даже шагнуть, и старый выбор
+        // заканчивал маршрут сразу. Изолированный узел — последний вариант.
+        List<int> starts = NearestNodes(from, 4.5f, 2.8f, 4, NodeFilter.Outgoing);
+        if (starts.Count == 0) starts = NearestNodes(from, 7.0f, 5.0f, 4, NodeFilter.Outgoing);
+        if (starts.Count == 0) starts = NearestNodes(from, 4.5f, 2.8f, 2);
         if (starts.Count == 0) starts = NearestNodes(from, 7.0f, 5.0f, 2);
         if (starts.Count == 0)
         {
@@ -754,7 +907,9 @@ public sealed class NavMesh
             return false;
         }
 
-        List<int> goals = NearestNodes(to, 6.0f, 3.2f, 8);
+        List<int> goals = NearestNodes(to, 6.0f, 3.2f, 8, NodeFilter.Connected);
+        if (goals.Count == 0) goals = NearestNodes(to, 8.0f, 5.5f, 8, NodeFilter.Connected);
+        if (goals.Count == 0) goals = NearestNodes(to, 6.0f, 3.2f, 8);
         if (goals.Count == 0) goals = NearestNodes(to, 8.0f, 5.5f, 8);
         if (goals.Count == 0)
         {
@@ -774,21 +929,31 @@ public sealed class NavMesh
             List<int> wide = NearestNodes(to, 14f, 6f, 16);
             if (wide.Count > 0 && Search(starts, wide, ref compFail)) return true;
             FailComp++;
+            // Цель недостижима направленно (drop-линки односторонние).
+            // Ведём бота к ближайшей реально достижимой точке, а не в стену.
+            if (SearchNearest(starts, to, path, jumps, kinds))
+            {
+                nearest = true;
+                return true;
+            }
         }
         return false;
 
         bool Search(List<int> startList, List<int> goalList, ref bool anyCompFail)
         {
+            int[] comp = _comp!;
             foreach (int start in startList)
             {
-                int sc = _comp![start];
+                int sc = comp[start];
+                // Битсет достижимости берём один на старт, а не на каждую пару.
+                int[] reach = ReachBits(sc);
                 foreach (int goal in goalList)
                 {
-                    // A* cannot connect different strongly connected
-                    // components; without this check a doomed query explored
-                    // the whole map (and with 8 goal candidates multiplied
-                    // the cost by 16).
-                    if (_comp[goal] != sc)
+                    // Раньше требовался общий SCC у старта и цели. Но drop-линки
+                    // односторонние: маршрут «вниз/вверх по уровню» ложно
+                    // считался невозможным. Теперь достаточно достижимости.
+                    // A* по-прежнему не запускаем в заведомо мёртвую сторону.
+                    if (comp[goal] != sc && !BitHas(reach, comp[goal]))
                     {
                         anyCompFail = true;
                         continue;
@@ -812,19 +977,77 @@ public sealed class NavMesh
         }
     }
 
+    /// <summary>Цель недостижима: ищем ближайший к ней узел, до которого
+    /// старт реально дойдёт, и строим маршрут туда. Бот идёт к разумной
+    /// промежуточной точке вместо того, чтобы упираться в геометрию.</summary>
+    private bool SearchNearest(List<int> starts, Vector3 to, List<Vector3> path, List<bool> jumps, List<byte>? kinds)
+    {
+        // Два прохода: сначала 64 ближайших узла, потом заметно шире.
+        // В Turbine цель стоит на ящике 3x3 м, и в первые 64 попадали
+        // только узлы его крышки, до которых не дойти никогда. Без второго
+        // прохода функция возвращала «пути нет» вместо точки у подножия.
+        if (TryNearestPool(starts, to, NearestNodes(to, 22f, 9f, 64, NodeFilter.Outgoing), path, jumps, kinds)) return true;
+        return TryNearestPool(starts, to, NearestNodes(to, 45f, 24f, 256, NodeFilter.Outgoing), path, jumps, kinds);
+    }
+
+    private bool TryNearestPool(List<int> starts, Vector3 to, List<int> pool,
+        List<Vector3> path, List<bool> jumps, List<byte>? kinds)
+    {
+        if (pool.Count == 0) return false;
+        int bestStart = -1, bestGoal = -1;
+        float bestScore = float.MaxValue;
+        float startScore = float.MaxValue;
+        int[] comp = _comp!;
+        foreach (int start in starts)
+        {
+            Vector3 sp = Nodes[start].Pos;
+            // Та же метрика, что у NearestNodes: горизонталь + высота.
+            float mine = Horizontal(sp, to) + MathF.Abs(sp.Y - to.Y) * 2.4f;
+            if (mine < startScore) startScore = mine;
+            int sc = comp[start];
+            int[] reach = ReachBits(sc);
+            foreach (int goal in pool)
+            {
+                if (goal == start) continue;
+                if (comp[goal] != sc && !BitHas(reach, comp[goal])) continue;
+                Vector3 gp = Nodes[goal].Pos;
+                float score = Horizontal(gp, to) + MathF.Abs(gp.Y - to.Y) * 2.4f;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestGoal = goal;
+                    bestStart = start;
+                }
+            }
+        }
+        // Достижимая точка должна быть заметно ближе к цели, чем старт,
+        // иначе это топтание на месте: пусть бот возьмёт роум/патруль.
+        if (bestGoal < 0 || bestScore > startScore - 1.0f) return false;
+        if (!TryAStar(bestStart, bestGoal, out List<int> seq, out List<LinkKind> seqKind)) return false;
+        BuildSmoothedPath(seq, seqKind, path, jumps, kinds);
+        return path.Count > 1;
+    }
+
+    private static float Horizontal(Vector3 a, Vector3 b)
+    {
+        float dx = a.X - b.X;
+        float dz = a.Z - b.Z;
+        return MathF.Sqrt(dx * dx + dz * dz);
+    }
+
     public static double DiagNearMs, DiagAstarMs, DiagSmoothMs;
     public static long FailStart, FailGoal, FailAstar, FailCap, FailComp;
     private static bool _capHit;
 
     /// <summary>Strongly connected components (Kosaraju) over the nav links.
-    /// Paths between different components are impossible, so reject them
-    /// immediately instead of burning a full-map A* expansion budget.</summary>
+    /// Different SCCs no longer mean "no path" (drops are one-way), so the
+    /// result feeds the condensation DAG used for reachability checks.</summary>
     private void EnsureComponents()
     {
         if (_comp != null && _comp.Length == Nodes.Length) return;
         int n = Nodes.Length;
         int[] comp = new int[n];
-        if (n == 0) { _comp = comp; return; }
+        if (n == 0) { _comp = comp; _compCount = 0; _compStart = null; _reachAll = null; _reachLazy = null; return; }
 
         int[] start = new int[n + 1];
         for (int i = 0; i < n; i++) start[i + 1] = start[i] + Nodes[i].Links.Count;
@@ -906,6 +1129,117 @@ public sealed class NavMesh
             cid++;
         }
         _comp = comp;
+        _compCount = cid;
+        _compStart = null;
+        _reachAll = null;
+        _reachLazy = null;
+    }
+
+    /// <summary>DAG компонент (конденсация) для проверки достижимости.
+    /// Дубли рёбер не убираем: их немного (единицы тысяч), а visited-метка
+    /// в обходе и так отсекает повторные заходы.</summary>
+    private void EnsureCondensation()
+    {
+        EnsureComponents();
+        if (_compStart != null) return;
+        int c = _compCount;
+        if (c <= 0)
+        {
+            _compStart = Array.Empty<int>();
+            _compAdj = Array.Empty<int>();
+            return;
+        }
+        int[] start = new int[c + 1];
+        int[] comp = _comp!;
+        for (int i = 0; i < Nodes.Length; i++)
+            foreach (Link link in Nodes[i].Links)
+                if (comp[i] != comp[link.To]) start[comp[i] + 1]++;
+        for (int i = 0; i < c; i++) start[i + 1] += start[i];
+        int[] adj = new int[start[c]];
+        int[] fill = new int[c];
+        for (int i = 0; i < Nodes.Length; i++)
+        {
+            int a = comp[i];
+            foreach (Link link in Nodes[i].Links)
+            {
+                int b = comp[link.To];
+                if (a == b) continue;
+                adj[start[a] + fill[a]++] = b;
+            }
+        }
+        _compStart = start;
+        _compAdj = adj;
+        if (_reachMark.Length < c) _reachMark = new int[c];
+        if (_reachStack.Length < c) _reachStack = new int[c];
+    }
+
+    /// <summary>Готовит конденсацию и (на небольших картах) битсеты
+    /// достижимости сразу для всех компонент. Не сериализуется в кэш:
+    /// из линков пересчитывается за миллисекунды.</summary>
+    public void EnsureReachability()
+    {
+        EnsureCondensation();
+        if (_compCount <= 0 || _compCount > EagerReachComps || _reachAll != null) return;
+        int[][] all = new int[_compCount][];
+        for (int c = 0; c < _compCount; c++) all[c] = ComputeReach(c);
+        _reachAll = all;
+    }
+
+    /// <summary>Битсет компонент, достижимых из comp по направленным линкам.
+    /// Для больших карт считается обходом конденсации по требованию и
+    /// кэшируется: один битсет — компонент/8 байт, кэш ограничен.</summary>
+    private int[] ReachBits(int comp)
+    {
+        EnsureCondensation();
+        if (_compCount <= 0 || comp < 0 || comp >= _compCount) return Array.Empty<int>();
+        // Кэш после LoadCache: на небольшой карте достраиваем сразу все
+        // битсеты (это доли миллисекунды), большая идёт ленивым путём.
+        if (_reachAll == null && _compCount <= EagerReachComps) EnsureReachability();
+        if (_reachAll != null) return _reachAll[comp];
+        _reachLazy ??= new Dictionary<int, int[]>();
+        if (_reachLazy.TryGetValue(comp, out int[]? cached)) return cached;
+        int[] bits = ComputeReach(comp);
+        if (_reachLazy.Count >= ReachCacheLimit) _reachLazy.Clear();
+        _reachLazy[comp] = bits;
+        return bits;
+    }
+
+    /// <summary>Обход конденсации от одной компоненты; visited-маска —
+    /// общая на весь навмеш, чтобы не выделять bool[] на каждый запрос.</summary>
+    private int[] ComputeReach(int comp)
+    {
+        EnsureCondensation();
+        int c = _compCount;
+        int[] bits = new int[(c + 31) >> 5];
+        if (comp < 0 || comp >= c) return bits;
+        int tick = ++_reachTick;
+        int top = 0;
+        int[] cstart = _compStart!;
+        int[] cadj = _compAdj!;
+        int[] stack = _reachStack;
+        int[] mark = _reachMark;
+        stack[top++] = comp;
+        mark[comp] = tick;
+        bits[comp >> 5] |= 1 << (comp & 31);
+        while (top > 0)
+        {
+            int cur = stack[--top];
+            for (int e = cstart[cur]; e < cstart[cur + 1]; e++)
+            {
+                int to = cadj[e];
+                if (mark[to] == tick) continue;
+                mark[to] = tick;
+                bits[to >> 5] |= 1 << (to & 31);
+                stack[top++] = to;
+            }
+        }
+        return bits;
+    }
+
+    private static bool BitHas(int[] bits, int index)
+    {
+        if (index < 0 || (index >> 5) >= bits.Length) return false;
+        return (bits[index >> 5] & (1 << (index & 31))) != 0;
     }
 
     private bool TryAStar(int start, int goal, out List<int> seq, out List<LinkKind> seqKind)
@@ -1026,19 +1360,32 @@ public sealed class NavMesh
         return _comp != null && node >= 0 && node < _comp.Length ? _comp[node] : -1;
     }
 
-    public int NearestNode(Vector3 position, float maxDistance, float maxHeight)
+    /// <summary>Достижим ли узел node из компоненты fromComp по направленным
+    /// линкам (drop-линки односторонние, поэтому «один SCC» — не ответ).
+    /// Используется кемпами и выбором целей, чтобы не платить за мёртвый A*.</summary>
+    public bool CanReachComp(int fromComp, int node)
     {
-        List<int> list = NearestNodes(position, maxDistance, maxHeight, 1);
+        EnsureReachability();
+        if (fromComp < 0 || fromComp >= _compCount || node < 0 || node >= Nodes.Length) return false;
+        int b = _comp![node];
+        if (b == fromComp) return true;
+        return BitHas(ReachBits(fromComp), b);
+    }
+
+    public int NearestNode(Vector3 position, float maxDistance, float maxHeight, NodeFilter filter = NodeFilter.Any)
+    {
+        List<int> list = NearestNodes(position, maxDistance, maxHeight, 1, filter);
         return list.Count > 0 ? list[0] : -1;
     }
 
     /// <summary>Nearest nodes, accelerated by a coarse 3D grid. The old scan
     /// walked all 10-35k nodes on every path query, which is what starved the
     /// bot thread once 100+ bots were online.</summary>
-    public List<int> NearestNodes(Vector3 position, float maxDistance, float maxHeight, int count)
+    public List<int> NearestNodes(Vector3 position, float maxDistance, float maxHeight, int count, NodeFilter filter = NodeFilter.Any)
     {
         List<(int Index, float Score)> best = new(count + 1);
         EnsureGrid();
+        if (filter == NodeFilter.Connected) EnsureInDegrees();
 
         int cx = (int)MathF.Floor(position.X / GridCell);
         int cy = (int)MathF.Floor(position.Y / GridCell);
@@ -1056,6 +1403,7 @@ public sealed class NavMesh
                     if (_grid == null || !_grid.TryGetValue(key, out List<int>? list)) continue;
                     foreach (int i in list)
                     {
+                        if (filter != NodeFilter.Any && !IsGraphNode(i, filter)) continue;
                         Vector3 node = Nodes[i].Pos;
                         float dy = MathF.Abs(node.Y - position.Y);
                         if (dy > maxHeight) continue;
@@ -1097,6 +1445,25 @@ public sealed class NavMesh
             }
             list.Add(i);
         }
+    }
+
+    private bool IsGraphNode(int i, NodeFilter filter)
+    {
+        if (Nodes[i].Links.Count > 0) return true;
+        if (filter == NodeFilter.Outgoing) return false;
+        return _inDeg != null && _inDeg[i] > 0;
+    }
+
+    /// <summary>Входящие линки нужны только фильтру Connected: верх шахты
+    /// или площадка телепорта может не иметь исходящих, но быть достижимой.
+    /// Считается один раз, линки после сборки не меняются.</summary>
+    private void EnsureInDegrees()
+    {
+        if (_inDeg != null && _inDeg.Length == Nodes.Length) return;
+        _inDeg = new int[Nodes.Length];
+        foreach (Node node in Nodes)
+            foreach (Link link in node.Links)
+                if (link.To >= 0 && link.To < _inDeg.Length) _inDeg[link.To]++;
     }
 
     private static long GridKey(int x, int y, int z)

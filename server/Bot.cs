@@ -50,6 +50,7 @@ public static class Bot
         public Vector3 MyPos;
         public bool Joined;
         public uint Seq;
+        public float LastInputSentAt;
         public int SnapshotCount;
         public int CreateRoom = -1;
         public int JoinRoom = -1;
@@ -84,6 +85,10 @@ public static class Bot
         public bool PathClimbing;
         public Vector3 PathClimbTarget;
         public float PathClimbPitch;
+        // Маршрут закончился в ближайшей достижимой к цели точке: сама цель
+        // за односторонним дропом/на другом острове. Признак нужен, чтобы не
+        // считать такую цель достигнутой и не лезть в стену по прямой.
+        public bool PathNearest;
         public float AimSkill;
         public float ReactionTime;
         public float NextScanAt;
@@ -198,6 +203,28 @@ public static class Bot
         public float MyMaxHealth = 100f;
         public bool MyReloading;
         public bool MyGrounded;
+        public bool MyAlive = true;
+
+        // Оружие по CWeaponQuery/SWeaponState (5 Гц). Бот остаётся обычным
+        // клиентом: патроны и таймер перезарядки приходят пакетом, а не из
+        // объектов Room.
+        public int WpnSlot = 2;
+        public int WpnMag;
+        public int WpnReserve;
+        public int WpnMagMax = 1;
+        public bool WpnReloading;
+        public int WpnReloadEndMs;
+        public int WpnWeaponId;
+        public bool WpnStateValid;
+        public float NextWeaponQueryAt;
+        public float LastWeaponSwitchAt = -100f;
+        public bool ReloadRequested;
+        public float ReloadRequestedAt;
+        public float NextReloadAt;
+        public bool WantPrimary;
+        public int Reloads;
+        public int DrySwitches;
+        public int CoverReloads;
 
         // Gunshot hearing. The server already broadcasts EShot to everyone,
         // so no protocol change is needed.
@@ -581,6 +608,7 @@ public static class Bot
                                 MyHealth = health;
                                 MyReloading = (flags & 16) != 0;
                                 MyGrounded = (flags & 4) != 0;
+                                MyAlive = (flags & 1) != 0;
                             }
                             Targets[id] = (pos, team, (flags & 1) != 0);
                             if (i < 4)
@@ -709,6 +737,9 @@ public static class Bot
                                 CampSet = false;
                                 CampRank = -1;
                                 MyReloading = false;
+                                MyAlive = false;
+                                ReloadRequested = false;
+                                WpnStateValid = false;
                                 KillerId = killer;
                                 DeathPos = deathPos;
                                 KilledAt = ClockNow;
@@ -732,7 +763,18 @@ public static class Bot
                                 MyHealth = health;
                                 MyMaxHealth = MathF.Max(1f, maxHealth);
                                 MyReloading = false;
+                                MyAlive = true;
                                 MyGrounded = false;
+                                // Респавн выдаёт полный лоадаут и слот 2:
+                                // возвращаемся на основное оружие.
+                                WeaponSlot = Zombie ? 0 : 2;
+                                WeaponId = Zombie ? 17 : 12;
+                                WeaponSkinId = 0;
+                                WantPrimary = !Zombie;
+                                ReloadRequested = false;
+                                WpnStateValid = false;
+                                NextWeaponQueryAt = 0f;
+                                LastWeaponSwitchAt = -100f;
                                 HasSound = false;
                                 SoundAimReady = false;
                                 AimErrorYaw = 0f;
@@ -828,6 +870,29 @@ public static class Bot
                             reader.GetByte();
                             reader.GetString();
                         }
+                        break;
+                    }
+                    case Protocol.SWeaponState:
+                    {
+                        int slot = reader.GetByte();
+                        int mag = reader.GetUShort();
+                        int reserve = reader.GetUShort();
+                        int magMax = reader.GetUShort();
+                        bool reloading = reader.GetByte() != 0;
+                        int reloadEndMs = reader.GetUShort();
+                        int weaponId = reader.GetUShort();
+                        WpnSlot = slot;
+                        WpnMag = mag;
+                        WpnReserve = reserve;
+                        WpnMagMax = Math.Max(1, magMax);
+                        WpnReloading = reloading;
+                        WpnReloadEndMs = reloadEndMs;
+                        WpnWeaponId = weaponId;
+                        WpnStateValid = true;
+                        // Локальные поля держим в согласии с сервером: смена
+                        // могла быть отклонена кулдауном или зомби-режимом.
+                        WeaponSlot = slot;
+                        if (weaponId > 0) WeaponId = weaponId;
                         break;
                     }
                     case Protocol.SCorrect:
@@ -1311,7 +1376,12 @@ public static class Bot
                 PathAt = now;
                 PathIndex = 0;
                 JumpIndex = -1;
-                if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds) || Path.Count == 0) return false;
+                // nearest=true: навмеш вернул путь до ближайшей достижимой
+                // точки, потому что сама цель за односторонним дропом.
+                PathNearest = false;
+                if (!Nav.FindPath(MyPos, goal, Path, PathJumps, PathKinds, out bool nearest) || Path.Count == 0)
+                    return false;
+                PathNearest = nearest;
                 ok = true;
                 return true;
             }
@@ -1324,6 +1394,12 @@ public static class Bot
                     PathFails++;
                     if (PathFails % 200 == 1)
                         Console.WriteLine($"[path] fail {Name} map={Map?.Key ?? "?"} from=({MyPos.X:F1},{MyPos.Y:F1},{MyPos.Z:F1}) to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1})");
+                }
+                else if (PathNearest && PathCalls % 400 == 1)
+                {
+                    // Цель недостижима направленно: маршрут идёт к ближайшей
+                    // достижимой точке. Пишем редко — только для диагностики.
+                    Console.WriteLine($"[path] nearest {Name} map={Map?.Key ?? "?"} to=({goal.X:F1},{goal.Y:F1},{goal.Z:F1}) end=({Path[^1].X:F1},{Path[^1].Y:F1},{Path[^1].Z:F1})");
                 }
             }
         }
@@ -1746,9 +1822,10 @@ public static class Bot
                 int rank = (CampRank + attempt) % limit;
                 (int node, Vector3 basePos, float score) = camps[rank];
                 if (BadCamps.Contains(node)) continue;
-                // A camp in another component cannot be walked to from here;
-                // skip it before paying for a doomed A* query.
-                if (myComp >= 0 && Nav.ComponentOf(node) != myComp) continue;
+                // Раньше требовался общий SCC со стартом. Drop-линки
+                // односторонние, поэтому кемп ниже по уровню ложно
+                // отбрасывался. Теперь — проверка достижимости по DAG.
+                if (myComp >= 0 && !Nav.CanReachComp(myComp, node)) continue;
 
                 int guard = Nav.NearestNode(basePos + GuardOffset(), 3.0f, 1.8f);
                 Vector3 goal = guard >= 0 ? Nav.Nodes[guard].Pos : basePos;
@@ -2020,7 +2097,102 @@ public static class Bot
                 AiCalls++;
             }
 
+            // Оружие: опрос состояния, проактивная перезарядка и переход на
+            // пистолет/нож. Кнопка Reload попадает в тот же CInput ниже.
+            UpdateWeapon(now);
+
             SendInput(now);
+        }
+
+        /// <summary>
+        /// Честный сетевой цикл оружия: раз в 0.2 с (5 Гц) спрашиваем сервер
+        /// CWeaponQuery, по SWeaponState кэшируем mag/reserve/таймер. Сами
+        /// решаем только когда перезарядиться и на какой слот перейти; все
+        /// лимиты (кулдаун смены, скорость перезарядки) остаются на сервере.
+        /// </summary>
+        private void UpdateWeapon(float now)
+        {
+            if (Peer == null || !Joined) return;
+
+            if (now >= NextWeaponQueryAt)
+            {
+                NextWeaponQueryAt = now + 0.2f;
+                NetDataWriter q = new();
+                q.Put(Protocol.CWeaponQuery);
+                Peer.Send(q, DeliveryMethod.Unreliable);
+            }
+
+            if (!WpnStateValid || !MyAlive || Zombie)
+            {
+                ReloadRequested = false;
+                return;
+            }
+
+            bool reloading = WpnReloading || MyReloading;
+            if (reloading)
+            {
+                // Перезарядку не прерываем: смена слота на сервере её
+                // отменяет, и прогресс теряется.
+                ReloadRequested = false;
+                return;
+            }
+            if (ReloadRequested && now - ReloadRequestedAt > 0.6f)
+                ReloadRequested = false;
+
+            bool dry = WpnMag <= 0 && WpnReserve <= 0;
+
+            // Патронов нет ни в магазине, ни в запасе: пистолет, потом нож.
+            if (dry && now - LastWeaponSwitchAt >= 0.45f)
+            {
+                int want = WpnSlot == 2 ? 1 : WpnSlot == 1 ? 0 : -1;
+                if (want >= 0)
+                {
+                    WantPrimary = false;
+                    SwitchWeapon(want, now);
+                    DrySwitches++;
+                    return;
+                }
+            }
+
+            // Основное снова доступно (респавн): возвращаемся на слот 2.
+            if (WantPrimary && WpnSlot != 2 && now - LastWeaponSwitchAt >= 0.45f)
+            {
+                SwitchWeapon(2, now);
+                return;
+            }
+
+            // Проактивная перезарядка: не стреляем и магазин ниже 35%.
+            int magMax = Math.Max(1, WpnMagMax);
+            if (!OutFire && !Firing && WpnReserve > 0 &&
+                WpnMag * 100 < magMax * 35 &&
+                !ReloadRequested && now >= NextReloadAt)
+            {
+                ReloadRequested = true;
+                ReloadRequestedAt = now;
+                NextReloadAt = now + 0.8f;
+                Reloads++;
+            }
+        }
+
+        /// <summary>Смена слота тем же CSelectWeapon, что и раньше.</summary>
+        private void SwitchWeapon(int slot, float now)
+        {
+            if (Peer == null || !Joined || Zombie) return;
+            int id = slot == 0 ? 17 : slot == 1 ? 1 : 12;
+            WeaponSlot = slot;
+            WeaponId = id;
+            WeaponSkinId = 0;
+            LastWeaponSwitchAt = now;
+            WpnStateValid = false;
+            NextWeaponQueryAt = 0f; // сразу уточняем патроны нового слота
+            ReloadRequested = false;
+            NetDataWriter w = new();
+            w.Put(Protocol.CSelectWeapon);
+            w.Put((byte)slot);
+            w.Put((ushort)id);
+            w.Put((ushort)0);
+            Peer.Send(w, DeliveryMethod.ReliableOrdered);
+            Console.WriteLine($"[{Name}] weapon slot={slot} id={id} dry={DrySwitches}");
         }
 
         private void SendWeapon()
@@ -2133,19 +2305,33 @@ public static class Bot
 
             bool covering = now < CoverUntil;
             bool lowHp = MyHealth < MyMaxHealth * BotTune.CoverHpFrac;
+            bool reloadGate = MyReloading || WpnReloading;
             // Cover only while nobody is in sight or while reloading: running
             // behind a wall with a visible enemy just made the bots silent.
+            // Перезарядка — повод реально уйти за стену, а не стоять с пустым
+            // магазином на линии огня.
             if (!PathClimbing && !covering && now >= NextCoverAt &&
-                (MyReloading || (lowHp && !hasVisible)) &&
+                (reloadGate || (lowHp && !hasVisible)) &&
                 (hasVisible || (HasSound && now - SoundAt < 4f)))
             {
-                NextCoverAt = now + 2.5f;
                 Vector3 threatPos = hasVisible ? visiblePos : SoundPos;
                 if (TrySetCoverPath(now, threatPos))
                 {
-                    CoverUntil = now + 2.4f;
+                    NextCoverAt = now + 2.5f;
+                    // Держим укрытие до конца перезарядки, затем возвращаемся.
+                    float coverFor = reloadGate
+                        ? MathF.Max(2.4f, WpnReloadEndMs / 1000f + 0.4f)
+                        : 2.4f;
+                    CoverUntil = now + coverFor;
                     covering = true;
-                    Console.WriteLine($"[{Name}] cover reload={MyReloading} hp={MyHealth:F0}");
+                    if (reloadGate) CoverReloads++;
+                    Console.WriteLine($"[{Name}] cover reload={reloadGate} hp={MyHealth:F0}");
+                }
+                else
+                {
+                    // Укрытие не нашлось с первого раза: иначе кулдаун 2.5 с
+                    // съедал всю перезарядку и бот стоял на линии огня.
+                    NextCoverAt = now + 0.9f;
                 }
             }
 
@@ -2251,10 +2437,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Маршрута нет: вплотную и по видимости — прямо,
+                        // иначе шаг к узлу навмеша. В стену не идём.
+                        wish = NoPathStep(Goal, 2.2f);
                         if (wish.LengthSquared() < 0.0001f) jumpNow = true;
                     }
                     sprint = true;
@@ -2281,20 +2466,14 @@ public static class Bot
                     }
                     else if (CampSet && !CampReached)
                     {
-                        // The route vanished. Keep closing on the hold spot
-                        // directly; the stuck handler will blacklist a camp
-                        // that is truly unreachable.
-                        Vector3 to = CampPos - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Маршрут пропал. Прямо к точке сбора — только
+                        // вплотную и по видимости, иначе обход по навмешу;
+                        // застрявший кемп снимет обработчик stuck.
+                        wish = NoPathStep(CampPos, 2.2f);
                     }
                     else if (HasGoal && !CampSet)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        wish = NoPathStep(Goal, 2.2f);
                         if (wish.LengthSquared() < 0.0001f) jumpNow = true;
                     }
 
@@ -2403,17 +2582,15 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     else if (!tooHigh)
                     {
-                        Vector3 to = threat - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Прямой заход только вплотную и по видимости: зомби
+                        // за углом обходит по навмешу, а не стирает стену.
+                        wish = NoPathStep(threat, 2.0f);
                     }
 
                     float hd = HorizontalDist(MyPos, threat);
@@ -2443,10 +2620,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     sprint = true;
                 }
@@ -2477,10 +2653,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                     sprint = memAge < 10f;
                 }
@@ -2498,10 +2673,9 @@ public static class Bot
                     }
                     else if (HasGoal)
                     {
-                        Vector3 to = Goal - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.0f);
+                        // Путь пропал: прямо к цели — только вплотную и по
+                        // видимости, иначе обход по узлам навмеша (не в стену).
+                        wish = NoPathStep(Goal, 2.0f);
                     }
                 }
             }
@@ -2522,10 +2696,9 @@ public static class Bot
                     }
                     else
                     {
-                        Vector3 to = visiblePos - MyPos;
-                        to.Y = 0f;
-                        if (to.LengthSquared() > 0.01f)
-                            wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                        // Виден, но маршрута нет: подходим по узлам навмеша,
+                        // прямое движение — только вплотную и по видимости.
+                        wish = NoPathStep(visiblePos, 2.2f);
                     }
                     sprint = true;
                 }
@@ -2623,10 +2796,8 @@ public static class Bot
                 }
                 else if (HasGoal)
                 {
-                    Vector3 to = Goal - MyPos;
-                    to.Y = 0f;
-                    if (to.LengthSquared() > 0.01f)
-                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                    // Без маршрута — обход по навмешу, а не сквозь геометрию.
+                    wish = NoPathStep(Goal, 2.2f);
                 }
 
                 sprint = hasLead && HorizontalDist(MyPos, lead) > 10f;
@@ -2651,10 +2822,8 @@ public static class Bot
                 }
                 else if (HasGoal)
                 {
-                    Vector3 to = Goal - MyPos;
-                    to.Y = 0f;
-                    if (to.LengthSquared() > 0.01f)
-                        wish = ChooseDirection(Vector3.Normalize(to), 2.2f);
+                    // Без маршрута — обход по навмешу, а не сквозь геометрию.
+                    wish = NoPathStep(Goal, 2.2f);
                 }
             }
 
@@ -2746,7 +2915,7 @@ public static class Bot
             // Reloading is the only hard gate now. Cover and suppression no
             // longer silence a bot that can see its target (the server rejects
             // shots during reload anyway).
-            if (MyReloading || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
+            if (reloadGate || (covering && !hasVisible) || (suppressHold && !hasVisible)) fireNow = false;
 
             // Perceived reaction: time from the first frame the enemy was
             // visible to the first shot. For TDM this is logged inside the
@@ -2916,6 +3085,7 @@ public static class Bot
                 PathKinds.Clear();
                     PathIndex = 0;
                     JumpIndex = -1;
+                    PathNearest = false;
                     NextRepathAt = 0f;
 
                     // Stuck on the way into the hold spot: this camp is not
@@ -3074,14 +3244,22 @@ public static class Bot
             float mz = Vector3.Dot(OutWish, forward);
 
             byte buttons = 0;
-            if (OutFire) buttons |= Protocol.BtnFire;
+            bool reloading = MyReloading || (WpnStateValid && WpnReloading);
+            if (OutFire && !ReloadRequested && !reloading) buttons |= Protocol.BtnFire;
+            if (ReloadRequested) buttons |= Protocol.BtnReload;
             if (jump) buttons |= Protocol.BtnJump;
 
             Seq++;
             Inputs++;
+            // v7 CInput: client frame time in 1/60 s. The bot sends at 30 Hz,
+            // so a normal frame is 2 ticks; jitter is clamped to 1..4.
+            float elapsed = LastInputSentAt > 0f ? now - LastInputSentAt : 1f / 30f;
+            LastInputSentAt = now;
+            byte dtTicks = (byte)Math.Clamp((int)MathF.Round(elapsed * 60f), 1, 4);
             NetDataWriter w = new();
             w.Put(Protocol.CInput);
             w.Put(Seq);
+            w.Put(dtTicks);
             w.Put(mx);
             w.Put(mz);
             w.Put(Yaw);
@@ -3276,7 +3454,7 @@ public static class Bot
                 float cone = MathF.Min(BotTune.FireConeMax,
                                        BotTune.FireConeBase + VisibleDist * BotTune.FireConePerM);
                 bool fire = UpdateBurst(now, err, cone);
-                if (MyReloading || PathClimbing) fire = false;
+                if (MyReloading || WpnReloading || PathClimbing) fire = false;
                 OutFire = fire;
                 LogReaction(now, true, fire, VisibleYaw, VisibleDist);
             }
@@ -3288,7 +3466,7 @@ public static class Bot
                 if (now - LastTargetSeenAt > BotTune.FireLost) Firing = false;
                 bool finishing = LastAimValid && now < FireUntil &&
                                  now - LastTargetSeenAt < BotTune.FireMemory &&
-                                 !MyReloading && !PathClimbing &&
+                                 !MyReloading && !WpnReloading && !PathClimbing &&
                                  now >= CoverUntil && !SuppressHoldActive;
                 if (finishing)
                 {
@@ -3753,7 +3931,9 @@ public static class Bot
                     ? Nav.RandomNodeNear(Rng, center, 38f)
                     : Nav.RandomNodeNear(Rng, MyPos, 30f);
                 if (index < 0) continue;
-                if (myComp >= 0 && Nav.ComponentOf(index) != myComp) continue;
+                // Как и с кемпами: не общий SCC, а достижимость по
+                // направленным линкам (дропы наверх не ходят, вниз — да).
+                if (myComp >= 0 && !Nav.CanReachComp(myComp, index)) continue;
                 Vector3 p = Nav.Nodes[index].Pos;
                 float dMe = HorizontalDist(p, MyPos);
                 if (dMe < 8f || dMe > 55f) continue;
@@ -3866,6 +4046,79 @@ public static class Bot
             }
 
             return false;
+        }
+
+        /// <summary>Прямое движение к цели допустимо только вплотную (≤2 м)
+        /// и при прямой видимости. Иначе бот гарантированно упирается в стену:
+        /// stuck каждые 0.7 с, репат, переворот AvoidSide — те самые круги.</summary>
+        private bool CanStepDirect(Vector3 target)
+        {
+            float hd = HorizontalDist(MyPos, target);
+            if (hd > 2.0f) return false;
+            if (MathF.Abs(target.Y - MyPos.Y) > 1.4f) return false;
+            if (Map == null || hd < 0.35f) return true;
+            Vector3 eye = MyPos + new Vector3(0f, 1.0f, 0f);
+            Vector3 aim = new(target.X, target.Y + 1.0f, target.Z);
+            Vector3 delta = aim - eye;
+            float len = delta.Length();
+            if (len < 0.3f) return true;
+            return !Map.Bvh.Raycast(eye, delta / len, len - 0.25f, out _, out _);
+        }
+
+        /// <summary>Маршрута нет. Порядок: прямо (вплотную + видимость) →
+        /// шаг к ближайшему узлу навмеша, который приближает к цели → цель
+        /// сбрасывается, и следующий тик возьмёт роум/патруль. Идти в
+        /// геометрию «по прямой» запрещено — это и был стир в стену.</summary>
+        private Vector3 NoPathStep(Vector3 target, float probe)
+        {
+            if (CanStepDirect(target))
+            {
+                Vector3 to = target - MyPos;
+                to.Y = 0f;
+                if (to.LengthSquared() > 0.01f)
+                {
+                    Vector3 dir = ChooseDirection(Vector3.Normalize(to), probe);
+                    if (dir.LengthSquared() > 0.0001f) return dir;
+                }
+            }
+            if (SteerByNavNodes(target, out Vector3 wish)) return wish;
+            // Ни видимости, ни узлов рядом: цель недостижима отсюда. Бросаем
+            // её и разрешаем выбор новой цели в этом же тике (роум/патруль).
+            HasGoal = false;
+            NextGoalRetryAt = 0f;
+            return Vector3.Zero;
+        }
+
+        /// <summary>Шаг по узлу навмеша в радиусе 3 м, который приближает к
+        /// цели: обход препятствия по графу, а не по прямой через стену.</summary>
+        private bool SteerByNavNodes(Vector3 target, out Vector3 wish)
+        {
+            wish = Vector3.Zero;
+            if (Nav == null) return false;
+            float current = HorizontalDist(MyPos, target);
+            int best = -1;
+            float bestScore = float.MaxValue;
+            foreach (int i in Nav.NearestNodes(MyPos, 3.0f, 2.2f, 32))
+            {
+                Vector3 p = Nav.Nodes[i].Pos;
+                float d = HorizontalDist(p, target);
+                if (d > current - 0.6f) continue;
+                Vector3 step = p - MyPos;
+                step.Y = 0f;
+                if (step.LengthSquared() < 0.09f) continue;
+                float score = d + MathF.Abs(p.Y - MyPos.Y) * 1.5f;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = i;
+                }
+            }
+            if (best < 0) return false;
+            Vector3 node = Nav.Nodes[best].Pos;
+            Vector3 dir = node - MyPos;
+            dir.Y = 0f;
+            wish = ChooseDirection(Vector3.Normalize(dir), 1.2f);
+            return wish.LengthSquared() > 0.0001f;
         }
 
         private Vector3 ChooseDirection(Vector3 desired, float probe)
@@ -4473,6 +4726,7 @@ public static class Bot
                     nextStatus = now + 5f;
                     int connected = 0, joined = 0;
                     int moved = 0, jumps = 0, stuck = 0, inputs = 0, aiCalls = 0, combatCalls = 0;
+                    int reloads = 0, drySwitches = 0, coverReloads = 0;
                     double aiMs = 0, reactMs = 0, combatMs = 0;
                     long reactCount = 0;
                     float travel = 0f;
@@ -4490,12 +4744,15 @@ public static class Bot
                         aiCalls += bot.AiCalls;
                         combatMs += bot.CombatMs;
                         combatCalls += bot.CombatCalls;
+                        reloads += bot.Reloads;
+                        drySwitches += bot.DrySwitches;
+                        coverReloads += bot.CoverReloads;
                         reactMs += bot.ReactMs;
                         reactCount += bot.ReactCount;
                     }
                     _connected = connected;
                     _joined = joined;
-                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount} combat={(combatCalls > 0 ? combatMs / combatCalls : 0):F2}ms");
+                    Console.WriteLine($"[bots] connected={connected}/{_clients.Count} joined={joined} assigned={_manager.AssignedNow} target={_manager.TargetNow} botrooms={_manager.BotRoomCount} moved={moved} travel={(joined > 0 ? travel / joined : 0f):F0}m jumps={jumps} stuck={stuck} ai={(aiCalls > 0 ? aiMs / aiCalls : 0):F2}ms in={(joined > 0 && now > 1f ? inputs / (joined * now) : 0f):F0}/s path={(PathCalls > 0 ? PathMs / PathCalls : 0):F1}ms/{PathCalls}/{PathFails} nav={NavMesh.DiagNearMs:F0}/{NavMesh.DiagAstarMs:F0}/{NavMesh.DiagSmoothMs:F0} pf={NavMesh.FailStart}/{NavMesh.FailGoal}/{NavMesh.FailAstar}/{NavMesh.FailCap}/{NavMesh.FailComp} react={(reactCount > 0 ? reactMs / reactCount : 0):F0}ms/{reactCount} reloads={reloads} drySwitches={drySwitches} coverReloads={coverReloads} combat={(combatCalls > 0 ? combatMs / combatCalls : 0):F2}ms");
                 }
 
                 Thread.Sleep(10);
@@ -4530,6 +4787,7 @@ public static class Bot
         if (!Diag) return;
         int bots = 0;
         float visible = 0f, fire = 0f, zero = 0f, maxSilence = 0f, maxYaw = 0f;
+        int reloads = 0, drySwitches = 0, coverReloads = 0;
         List<float> react = new();
         foreach (BotClient bot in clients)
         {
@@ -4539,6 +4797,9 @@ public static class Bot
             zero += bot.DiagZeroTime;
             maxSilence = MathF.Max(maxSilence, bot.DiagMaxSilence);
             maxYaw = MathF.Max(maxYaw, bot.DiagMaxYaw);
+            reloads += bot.Reloads;
+            drySwitches += bot.DrySwitches;
+            coverReloads += bot.CoverReloads;
             react.AddRange(bot.DiagReact);
         }
         react.Sort();
@@ -4549,7 +4810,8 @@ public static class Bot
                           $"duty={(visible > 0f ? 100f * fire / visible : 0f):F1} " +
                           $"zero={zero:F1} zeroPct={(visible > 0f ? 100f * zero / visible : 0f):F1} " +
                           $"maxSilence={maxSilence:F2} maxYaw={maxYaw:F1} " +
-                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0}");
+                          $"reactN={react.Count} p50={Pick(0.5f):F0} p95={Pick(0.95f):F0} " +
+                          $"reloads={reloads} drySwitches={drySwitches} coverReloads={coverReloads}");
     }
 
     public static int Run(string[] args)

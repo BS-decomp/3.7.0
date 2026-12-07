@@ -529,9 +529,28 @@ public sealed class NetClient : MonoBehaviour
 				float cy = reader.GetFloat();
 				float cz = reader.GetFloat();
 				float cyaw = reader.GetFloat();
+				bool hasPitch = reader.AvailableBytes >= 4;
+				float cpitch = hasPitch ? reader.GetFloat() : 0f;
+				bool hasAck = reader.AvailableBytes >= 4;
+				uint ack = hasAck ? reader.GetUInt() : 0u;
 				if (NetPlayers.Instance != null)
 				{
-					NetPlayers.Instance.OnCorrection(new Vector3(cx, cy, cz), cyaw);
+					NetPlayers.Instance.OnCorrection(new Vector3(cx, cy, cz), cyaw, hasPitch, cpitch, hasAck, ack);
+				}
+				break;
+			}
+			case NetProtocol.SWeaponState:
+			{
+				byte wslot = reader.GetByte();
+				ushort mag = reader.GetUShort();
+				ushort reserve = reader.GetUShort();
+				ushort magMax = reader.GetUShort();
+				bool reloading = reader.GetByte() != 0;
+				ushort reloadMs = reader.GetUShort();
+				ushort weaponId = reader.GetUShort();
+				if (NetPlayers.Instance != null)
+				{
+					NetPlayers.Instance.OnWeaponState(wslot, mag, reserve, magMax, reloading, reloadMs, weaponId);
 				}
 				break;
 			}
@@ -1277,7 +1296,7 @@ public sealed class NetClient : MonoBehaviour
 		_peer.Send(w, DeliveryMethod.ReliableOrdered);
 	}
 
-	public void SendInput(uint seq, float moveX, float moveZ, float yaw, float pitch, byte buttons)
+	public void SendInput(uint seq, byte dtTicks, float moveX, float moveZ, float yaw, float pitch, byte buttons)
 	{
 		if (LocalSession || _peer == null || !IsReady)
 		{
@@ -1286,6 +1305,7 @@ public sealed class NetClient : MonoBehaviour
 		NetDataWriter w = new NetDataWriter();
 		w.Put(NetProtocol.CInput);
 		w.Put(seq);
+		w.Put(dtTicks);
 		w.Put(moveX);
 		w.Put(moveZ);
 		w.Put(yaw);
@@ -1294,20 +1314,15 @@ public sealed class NetClient : MonoBehaviour
 		_peer.Send(w, DeliveryMethod.Unreliable);
 	}
 
-	public void SendPos(Vector3 pos, float yaw, float pitch)
+	public void SendWeaponQuery()
 	{
 		if (LocalSession || _peer == null || !IsReady)
 		{
 			return;
 		}
 		NetDataWriter w = new NetDataWriter();
-		w.Put(NetProtocol.CPos);
-		w.Put(pos.x);
-		w.Put(pos.y);
-		w.Put(pos.z);
-		w.Put(yaw);
-		w.Put(pitch);
-		_peer.Send(w, DeliveryMethod.Sequenced);
+		w.Put(NetProtocol.CWeaponQuery);
+		_peer.Send(w, DeliveryMethod.Unreliable);
 	}
 
 	public void SendChat(string text)
@@ -1470,7 +1485,8 @@ public sealed class NetClient : MonoBehaviour
 		return type == NetProtocol.SJoinOk || type == NetProtocol.SSnapshot ||
 			type == NetProtocol.SEvent || type == NetProtocol.SCorrect ||
 			type == NetProtocol.SPlayers || type == NetProtocol.SMapChange ||
-			type == NetProtocol.SLeft || type == NetProtocol.SMatchResult;
+			type == NetProtocol.SLeft || type == NetProtocol.SMatchResult ||
+			type == NetProtocol.SWeaponState;
 	}
 
 	public void SetName(string name)

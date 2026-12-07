@@ -1,6 +1,6 @@
 public static class NetProtocol
 {
-	public const int Version = 6;
+	public const int Version = 7;
 	public const int Port = 14883;
 	public const string ExternalHost = "212.164.115.37";
 	public const string ConnectionKey = "vlalstrike";
@@ -23,6 +23,7 @@ public static class NetProtocol
 	public const byte CSetName = 13;
 	public const byte CPos = 14;
 	public const byte CDiag = 15;
+	public const byte CWeaponQuery = 16;
 
 	public const byte SHello = 101;
 	public const byte SRoomList = 102;
@@ -40,6 +41,7 @@ public static class NetProtocol
 	public const byte SPlayers = 114;
 	public const byte SMapChange = 115;
 	public const byte SMatchResult = 116;
+	public const byte SWeaponState = 117;
 
 	public const byte EShot = 1;
 	public const byte EDeath = 2;

@@ -12,6 +12,12 @@ public sealed class Config
     public bool Diag;
     public float Seconds; // 0 = run until Ctrl-C
 
+    // A player that sends no packet at all for this long is removed from the
+    // room like a normal disconnect. The client pings every second and sends
+    // CPos/CInput at 30 Hz, so this only fires for a frozen, crashed or
+    // force-stopped app, never for a slow level load.
+    public float IdleTimeout = 15f;
+
     // Built-in bots. The server owns them, so a restart brings the rooms back
     // without a separate --bot process.
     public bool BotsEnabled = true;
@@ -51,6 +57,7 @@ public sealed class Config
                 case "--verbose": config.Verbose = true; break;
                 case "--diag": config.Diag = true; break;
                 case "--seconds": config.Seconds = MathF.Max(0f, float.TryParse(Next(), out float secs) ? secs : config.Seconds); break;
+                case "--idle-timeout": config.IdleTimeout = Math.Clamp(float.TryParse(Next(), out float idle) ? idle : config.IdleTimeout, 5f, 300f); break;
                 case "--bots-min": config.BotsMin = Math.Max(0, int.TryParse(Next(), out int botsMin) ? botsMin : config.BotsMin); break;
                 case "--bots-max": config.BotsMax = Math.Max(0, int.TryParse(Next(), out int botsMax) ? botsMax : config.BotsMax); break;
                 case "--bot-rooms": config.BotRooms = Math.Clamp(int.TryParse(Next(), out int botRooms) ? botRooms : config.BotRooms, 1, 64); break;
@@ -65,7 +72,7 @@ public sealed class Config
                     break;
                 case "--help":
                 case "-h":
-                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --bots-min 90 --bots-max 120 --bot-rooms 15 --no-bots --verbose --diag --seconds 60");
+                    Console.WriteLine("VlalStrike.Server --port 14883 --maps maps --db data/vlalstrike.db --name VlalStrike --max-rooms 512 --tick 30 --bots-min 90 --bots-max 120 --bot-rooms 15 --no-bots --idle-timeout 15 --verbose --diag --seconds 60");
                     Environment.Exit(0);
                     break;
             }

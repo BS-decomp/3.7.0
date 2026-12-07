@@ -3,9 +3,19 @@ using System.Collections.Generic;
 using LiteNetLib;
 using LiteNetLib.Utils;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 public sealed class NetPlayers : MonoBehaviour
 {
+	private struct RemoteSample
+	{
+		public float Time;
+		public Vector3 Pos;
+		public float Yaw;
+		public float Pitch;
+		public byte Flags;
+	}
+
 	private sealed class Remote
 	{
 		public ushort Id;
@@ -23,7 +33,63 @@ public sealed class NetPlayers : MonoBehaviour
 		public byte Team;
 		public int Health;
 		public int MaxHealth;
+
+		public readonly RemoteSample[] Samples = new RemoteSample[32];
+		public int SampleStart;
+		public int SampleCount;
+
+		public void ClearSamples()
+		{
+			SampleStart = 0;
+			SampleCount = 0;
+		}
+
+		public void AddSample(RemoteSample sample)
+		{
+			int capacity = Samples.Length;
+			if (SampleCount < capacity)
+			{
+				Samples[(SampleStart + SampleCount) % capacity] = sample;
+				SampleCount++;
+			}
+			else
+			{
+				Samples[(SampleStart + SampleCount) % capacity] = sample;
+				SampleStart = (SampleStart + 1) % capacity;
+			}
+		}
+
+		public RemoteSample GetSample(int index)
+		{
+			return Samples[(SampleStart + index) % Samples.Length];
+		}
 	}
+
+	private struct InputSample
+	{
+		public uint Seq;
+		public Vector3 Pos;
+		public float Yaw;
+		public float Pitch;
+		public float Time;
+	}
+
+	private sealed class Tracer
+	{
+		public GameObject Root;
+		public LineRenderer Line;
+		public float EndTime;
+	}
+
+	private const float InputInterval = 1f / 30f;
+	private const float AmmoQueryInterval = 0.2f;
+	private const float RemoteDelay = 0.1f;
+	private const float MaxExtrapolation = 0.15f;
+	private const float HardSnapDistance = 2f;
+	private const float SmoothDistance = 0.25f;
+	private const float RemoteTeleportDistance = 4f;
+	private const int HistoryCapacity = 120;
+	private const int MaxTracers = 24;
 
 	public static NetPlayers Instance { get; private set; }
 
@@ -31,9 +97,12 @@ public sealed class NetPlayers : MonoBehaviour
 	private PlayerInput _local;
 	private GameObject _prefab;
 	private float _nextSend;
-	private uint _seq;
+	private float _nextAmmoQuery;
+	private float _lastInputAt;
+	private uint _seq = 1;
 	private int _lastHealth = -1;
 	private Vector3 _lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+	private Vector3 _lastCorrectionPos = new Vector3(float.MaxValue, 0f, 0f);
 	private float _nextPosLog;
 	private int _lastBlue = -1;
 	private int _lastRed = -1;
@@ -41,6 +110,21 @@ public sealed class NetPlayers : MonoBehaviour
 	private byte _lastRoundState = 255;
 	private float _nextScoreAt;
 	private readonly HashSet<ushort> _weaponLogged = new HashSet<ushort>();
+
+	private readonly InputSample[] _history = new InputSample[HistoryCapacity];
+	private int _historyStart;
+	private int _historyCount;
+
+	private Vector3 _corrOffset;
+	private float _corrYawDelta;
+	private float _corrPitchDelta;
+	private float _corrRemaining;
+	private bool _corrActive;
+	private uint _lastAckSeq;
+
+	private readonly List<Tracer> _tracers = new List<Tracer>();
+	private Material _tracerMaterial;
+	private bool _tracerMaterialTried;
 
 	private void Awake()
 	{
@@ -54,10 +138,14 @@ public sealed class NetPlayers : MonoBehaviour
 		_local = null;
 		_lastHealth = -1;
 		_lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+		_lastCorrectionPos = new Vector3(float.MaxValue, 0f, 0f);
 		_lastBlue = -1;
 		_lastRed = -1;
 		_lastTimerSec = -1;
 		_lastRoundState = 255;
+		_lastInputAt = 0f;
+		ClearHistory();
+		StopCorrection();
 	}
 
 	private void OnDestroy()
@@ -67,6 +155,11 @@ public sealed class NetPlayers : MonoBehaviour
 			Instance = null;
 		}
 		ClearRemotes();
+		if (_tracerMaterial != null)
+		{
+			UnityEngine.Object.Destroy(_tracerMaterial);
+			_tracerMaterial = null;
+		}
 	}
 
 	public void ClearRemotes()
@@ -86,39 +179,34 @@ public sealed class NetPlayers : MonoBehaviour
 		NetClient client = NetClient.Instance;
 		if (client == null || !client.IsReady || client.LocalSession || client.RoomId < 0)
 		{
+			StopCorrection();
 			return;
 		}
+
+		EnsureLocal();
+		if (_local == null)
+		{
+			return;
+		}
+
 		float now = Time.unscaledTime;
+		if (now >= _nextAmmoQuery)
+		{
+			_nextAmmoQuery = now + AmmoQueryInterval;
+			client.SendWeaponQuery();
+		}
+
 		if (now < _nextSend)
 		{
 			return;
 		}
-		_nextSend = now + 1f / 30f;
 
-		if (_local == null)
-		{
-			try
-			{
-				ControllerManager controller = GameManager.GetController();
-				if (controller != null)
-				{
-					_local = controller.PlayerInput;
-				}
-			}
-			catch (Exception)
-			{
-				_local = null;
-			}
-			if (_local == null)
-			{
-				return;
-			}
-			_lastHealth = -1;
-			_lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
-			Debug.Log("[Net] local input ready pos=" + _local.transform.position);
-		}
+		float dt = _lastInputAt > 0f ? now - _lastInputAt : InputInterval;
+		_lastInputAt = now;
+		_nextSend = now + InputInterval;
+		byte dtTicks = (byte)Mathf.Clamp(Mathf.RoundToInt(dt * 60f), 1, 4);
 
-		Vector3 move = _local.MoveAxis;
+		Vector2 move = _local.MoveAxis;
 		float yaw = _local.FPCamera != null ? _local.FPCamera.Yaw : 0f;
 		float pitch = _local.FPCamera != null ? _local.FPCamera.Pitch : 0f;
 
@@ -127,38 +215,284 @@ public sealed class NetPlayers : MonoBehaviour
 		{
 			buttons |= NetProtocol.BtnJump;
 		}
-		if (_local.PlayerWeapon != null && _local.PlayerWeapon.isFire)
+		if (_local.PlayerWeapon != null)
 		{
-			buttons |= NetProtocol.BtnFire;
+			if (_local.PlayerWeapon.isFire)
+			{
+				buttons |= NetProtocol.BtnFire;
+			}
+			if (_local.PlayerWeapon.isReload)
+			{
+				buttons |= NetProtocol.BtnReload;
+			}
 		}
 
-		Vector3 position = _local.transform.position;
-		client.SendInput(_seq++, move.x, move.y, yaw, pitch, buttons);
-		client.SendPos(position, yaw, pitch);
+		uint seq = _seq++;
+		client.SendInput(seq, dtTicks, move.x, move.y, yaw, pitch, buttons);
+		PushHistory(seq, _local.transform.position, yaw, pitch);
 	}
 
-	public void OnCorrection(Vector3 pos, float yaw)
+	private void LateUpdate()
 	{
-		NetClient client = NetClient.Instance;
-		if (client == null || client.LocalSession || client.RoomId < 0 || _local == null)
+		UpdateLocalCorrection();
+		RenderRemotes();
+		UpdateTracers();
+	}
+
+	private void EnsureLocal()
+	{
+		if (_local != null)
 		{
 			return;
 		}
 		try
 		{
-			Vector3 before = _local.transform.position;
-			_local.FPController.SetPosition(pos);
-			if (_local.FPCamera != null)
+			ControllerManager controller = GameManager.GetController();
+			if (controller != null)
 			{
-				_local.FPCamera.SetRotation(new Vector3(0f, yaw, 0f));
+				_local = controller.PlayerInput;
 			}
+		}
+		catch (Exception)
+		{
+			_local = null;
+		}
+		if (_local != null)
+		{
+			_lastHealth = -1;
+			_lastServerPos = new Vector3(float.MaxValue, 0f, 0f);
+			_lastCorrectionPos = new Vector3(float.MaxValue, 0f, 0f);
+			Debug.Log("[Net] local input ready pos=" + _local.transform.position);
+		}
+	}
+
+	private void PushHistory(uint seq, Vector3 pos, float yaw, float pitch)
+	{
+		int capacity = HistoryCapacity;
+		if (_historyCount < capacity)
+		{
+			_history[(_historyStart + _historyCount) % capacity] = new InputSample
+			{
+				Seq = seq,
+				Pos = pos,
+				Yaw = yaw,
+				Pitch = pitch,
+				Time = Time.unscaledTime
+			};
+			_historyCount++;
+		}
+		else
+		{
+			_history[_historyStart] = new InputSample
+			{
+				Seq = seq,
+				Pos = pos,
+				Yaw = yaw,
+				Pitch = pitch,
+				Time = Time.unscaledTime
+			};
+			_historyStart = (_historyStart + 1) % capacity;
+		}
+	}
+
+	private void ClearHistory()
+	{
+		_historyStart = 0;
+		_historyCount = 0;
+	}
+
+	private void PruneHistory(uint ack)
+	{
+		int capacity = HistoryCapacity;
+		while (_historyCount > 0 && _history[_historyStart].Seq <= ack)
+		{
+			_historyStart = (_historyStart + 1) % capacity;
+			_historyCount--;
+		}
+	}
+
+	private bool TryGetHistory(uint ack, out InputSample sample)
+	{
+		sample = default(InputSample);
+		int capacity = HistoryCapacity;
+		for (int i = _historyCount - 1; i >= 0; i--)
+		{
+			InputSample s = _history[(_historyStart + i) % capacity];
+			if (s.Seq <= ack)
+			{
+				sample = s;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private void StopCorrection()
+	{
+		_corrActive = false;
+		_corrOffset = Vector3.zero;
+		_corrYawDelta = 0f;
+		_corrPitchDelta = 0f;
+		_corrRemaining = 0f;
+	}
+
+	/// <summary>
+	/// Server position/angle at an acknowledged input. The error is measured
+	/// against the local position when that input was sent, so movement made
+	/// after the ack is not dragged backwards.
+	/// </summary>
+	public void OnCorrection(Vector3 pos, float yaw, bool hasPitch, float pitch, bool hasAck, uint ack)
+	{
+		NetClient client = NetClient.Instance;
+		if (client == null || client.LocalSession || client.RoomId < 0)
+		{
+			return;
+		}
+		EnsureLocal();
+		if (_local == null)
+		{
+			return;
+		}
+		try
+		{
+			if (hasAck && ack != 0 && ack < _lastAckSeq)
+			{
+				return;
+			}
+			Vector3 before = _local.transform.position;
+			InputSample positionRef = default(InputSample);
+			InputSample angleRef = default(InputSample);
+			bool hasAngleRef = hasAck && ack != 0 && TryGetHistory(ack, out angleRef);
+			bool hasPositionRef = hasAngleRef;
+			if (hasPositionRef)
+			{
+				InputSample after;
+				positionRef = TryGetHistory(ack + 1, out after) ? after : angleRef;
+			}
+			if (hasAck)
+			{
+				PruneHistory(ack);
+			}
+			if (hasAck && ack != 0)
+			{
+				_lastAckSeq = ack;
+			}
+
+			Vector3 error = hasPositionRef ? (pos - positionRef.Pos) : (pos - before);
+			float yawError = hasAngleRef
+				? Mathf.DeltaAngle(angleRef.Yaw, yaw)
+				: Mathf.DeltaAngle(_local.FPCamera != null ? _local.FPCamera.Yaw : yaw, yaw);
+			float pitchError = 0f;
+			if (hasPitch)
+			{
+				pitchError = pitch - (hasAngleRef ? angleRef.Pitch : _local.FPCamera != null ? _local.FPCamera.Pitch : pitch);
+			}
+
+			bool teleport = error.magnitude > HardSnapDistance;
+			if (!teleport && _lastCorrectionPos.x != float.MaxValue && (pos - _lastCorrectionPos).magnitude > 3f)
+			{
+				teleport = true;
+			}
+			_lastCorrectionPos = pos;
+
+			if (teleport)
+			{
+				SnapLocal(pos, yaw, hasPitch, pitch);
+				ClearHistory();
+				StopCorrection();
+				Debug.Log("[Net] correction snap from=(" + Fmt(before) + ") to=(" + Fmt(pos) + ") d=" + error.magnitude.ToString("F2") + " ack=" + ack);
+				return;
+			}
+
+			if (error.sqrMagnitude < 0.000004f && Mathf.Abs(yawError) < 0.05f && Mathf.Abs(pitchError) < 0.05f)
+			{
+				return;
+			}
+
+			float distance = error.magnitude;
+			float duration = distance <= SmoothDistance ? 0.1f : Mathf.Lerp(0.1f, 0.3f, Mathf.InverseLerp(SmoothDistance, HardSnapDistance, distance));
+
+			_corrOffset = error;
+			_corrYawDelta = yawError;
+			_corrPitchDelta = pitchError;
+			_corrOffset = Vector3.ClampMagnitude(_corrOffset, HardSnapDistance - 0.01f);
+			_corrYawDelta = Mathf.Clamp(_corrYawDelta, -10f, 10f);
+			_corrPitchDelta = Mathf.Clamp(_corrPitchDelta, -10f, 10f);
+			_corrRemaining = duration;
+			_corrActive = true;
 			_lastHealth = -1;
 			_lastServerPos = pos;
-			Debug.Log("[Net] correction from=(" + Fmt(before) + ") to=(" + Fmt(pos) + ") d=" + (before - pos).magnitude.ToString("F2"));
+			if (Time.unscaledTime >= _nextPosLog)
+			{
+				_nextPosLog = Time.unscaledTime + 0.5f;
+				Debug.Log("[Net] correction from=(" + Fmt(before) + ") d=" + distance.ToString("F2") + " ack=" + ack + " smooth=" + duration.ToString("F2"));
+			}
 		}
 		catch (Exception e)
 		{
 			Debug.LogWarning("[Net] correction: " + e.Message);
+		}
+	}
+
+	private void SnapLocal(Vector3 pos, float yaw, bool hasPitch, float pitch)
+	{
+		if (_local == null)
+		{
+			return;
+		}
+		_local.FPController.SetPosition(pos);
+		if (_local.FPCamera != null)
+		{
+			float p = hasPitch ? pitch : _local.FPCamera.Pitch;
+			_local.FPCamera.SetRotation(new Vector2(Mathf.Clamp(p, -89f, 89f), yaw));
+		}
+		_lastServerPos = pos;
+	}
+
+	private void UpdateLocalCorrection()
+	{
+		if (!_corrActive)
+		{
+			return;
+		}
+		NetClient client = NetClient.Instance;
+		if (client == null || !client.IsReady || client.LocalSession || _local == null)
+		{
+			StopCorrection();
+			return;
+		}
+		float dt = Time.deltaTime;
+		if (_corrRemaining <= 0f || dt <= 0f)
+		{
+			StopCorrection();
+			return;
+		}
+		float k = Mathf.Clamp01(dt / _corrRemaining);
+		Vector3 step = _corrOffset * k;
+		if (step.sqrMagnitude > 0.00000001f)
+		{
+			_local.FPController.SetPosition(_local.transform.position + step);
+			_corrOffset -= step;
+		}
+		if (_local.FPCamera != null)
+		{
+			float yawStep = _corrYawDelta * k;
+			if (Mathf.Abs(yawStep) > 0.0001f)
+			{
+				_local.FPCamera.Yaw = _local.FPCamera.Yaw + yawStep;
+				_corrYawDelta -= yawStep;
+			}
+			float pitchStep = _corrPitchDelta * k;
+			if (Mathf.Abs(pitchStep) > 0.0001f)
+			{
+				_local.FPCamera.Pitch = Mathf.Clamp(_local.FPCamera.Pitch + pitchStep, -89f, 89f);
+				_corrPitchDelta -= pitchStep;
+			}
+		}
+		_corrRemaining -= dt;
+		if (_corrRemaining <= 0f || (_corrOffset.sqrMagnitude < 0.000001f && Mathf.Abs(_corrYawDelta) < 0.01f && Mathf.Abs(_corrPitchDelta) < 0.01f))
+		{
+			StopCorrection();
 		}
 	}
 
@@ -271,7 +605,7 @@ public sealed class NetPlayers : MonoBehaviour
 			r.Alive = alive;
 			if (alive)
 			{
-				ShowRemote(r, pos, yaw);
+				ShowRemote(r, pos, yaw, pitch);
 			}
 			else
 			{
@@ -291,26 +625,23 @@ public sealed class NetPlayers : MonoBehaviour
 			r.Skin.UpdateSkin();
 		}
 
-		float speed = (pos - r.Position).magnitude * 30f;
-		float signed = 0f;
-		if (speed > 0.2f)
+		if (r.SampleCount > 0)
 		{
-			Vector3 dir = (pos - r.Position).normalized;
-			float yawRad = yaw * Mathf.PI / 180f;
-			Vector3 forward = new Vector3(Mathf.Sin(yawRad), 0f, Mathf.Cos(yawRad));
-			signed = Vector3.Dot(dir, forward) >= 0f ? speed : -speed;
+			RemoteSample last = r.GetSample(r.SampleCount - 1);
+			if ((pos - last.Pos).sqrMagnitude > RemoteTeleportDistance * RemoteTeleportDistance)
+			{
+				r.ClearSamples();
+			}
 		}
-		r.Position = pos;
-		r.Yaw = yaw;
-		r.Pitch = pitch;
+		RemoteSample sample = default(RemoteSample);
+		sample.Time = Time.unscaledTime;
+		sample.Pos = pos;
+		sample.Yaw = yaw;
+		sample.Pitch = pitch;
+		sample.Flags = flags;
+		r.AddSample(sample);
 
-		r.Skin.PhotonPosition = pos;
-		r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
-		r.Skin.SetPosition(pos);
-		r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
-		r.Skin.SetMove(Mathf.Clamp(signed, -8f, 8f));
 		r.Skin.SetGrounded((flags & 4) != 0);
-		r.Skin.SetRotate(0f - (float)Math.Round(pitch / 60f, 1));
 
 		if (r.WeaponSlot != slot || r.WeaponId != weaponId || r.WeaponSkinId != weaponSkin)
 		{
@@ -321,25 +652,132 @@ public sealed class NetPlayers : MonoBehaviour
 		}
 	}
 
-	private void ShowRemote(Remote r, Vector3 pos, float yaw)
+	private void RenderRemotes()
+	{
+		if (_remotes.Count == 0)
+		{
+			return;
+		}
+		float renderTime = Time.unscaledTime - RemoteDelay;
+		float frameDelta = Mathf.Max(Time.unscaledDeltaTime, 0.0001f);
+		foreach (Remote r in _remotes.Values)
+		{
+			if (!r.Alive || r.Skin == null || r.SampleCount == 0)
+			{
+				continue;
+			}
+			Vector3 pos;
+			float yaw;
+			float pitch;
+			Evaluate(r, renderTime, out pos, out yaw, out pitch);
+
+			Vector3 delta = pos - r.Position;
+			float speed = delta.magnitude / frameDelta;
+			float signed = 0f;
+			if (speed > 0.2f)
+			{
+				Vector3 dir = delta.normalized;
+				float yawRad = yaw * Mathf.PI / 180f;
+				Vector3 forward = new Vector3(Mathf.Sin(yawRad), 0f, Mathf.Cos(yawRad));
+				signed = Vector3.Dot(dir, forward) >= 0f ? speed : -speed;
+			}
+			r.Position = pos;
+			r.Yaw = yaw;
+			r.Pitch = pitch;
+
+			r.Skin.SetPosition(pos);
+			r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
+			r.Skin.SetMove(Mathf.Clamp(signed, -8f, 8f));
+			r.Skin.SetRotate(0f - (float)Math.Round(pitch / 60f, 1));
+		}
+	}
+
+	private static void Evaluate(Remote r, float renderTime, out Vector3 pos, out float yaw, out float pitch)
+	{
+		int count = r.SampleCount;
+		if (count == 1)
+		{
+			RemoteSample only = r.GetSample(0);
+			pos = only.Pos;
+			yaw = only.Yaw;
+			pitch = only.Pitch;
+			return;
+		}
+
+		RemoteSample first = r.GetSample(0);
+		RemoteSample last = r.GetSample(count - 1);
+		if (renderTime <= first.Time)
+		{
+			pos = first.Pos;
+			yaw = first.Yaw;
+			pitch = first.Pitch;
+			return;
+		}
+		if (renderTime >= last.Time)
+		{
+			RemoteSample prev = r.GetSample(count - 2);
+			float gap = Mathf.Max(last.Time - prev.Time, 0.0001f);
+			float extrapolate = Mathf.Min(renderTime - last.Time, MaxExtrapolation);
+			Vector3 velocity = (last.Pos - prev.Pos) / gap;
+			Vector3 step = velocity * extrapolate;
+			if (step.sqrMagnitude > 4f)
+			{
+				step = step.normalized * 2f;
+			}
+			pos = last.Pos + step;
+			yaw = last.Yaw;
+			pitch = last.Pitch;
+			return;
+		}
+
+		for (int i = 1; i < count; i++)
+		{
+			RemoteSample b = r.GetSample(i);
+			if (b.Time < renderTime)
+			{
+				continue;
+			}
+			RemoteSample a = r.GetSample(i - 1);
+			float span = b.Time - a.Time;
+			float t = span > 0.0001f ? Mathf.Clamp01((renderTime - a.Time) / span) : 1f;
+			pos = Vector3.Lerp(a.Pos, b.Pos, t);
+			yaw = Mathf.LerpAngle(a.Yaw, b.Yaw, t);
+			pitch = Mathf.Lerp(a.Pitch, b.Pitch, t);
+			return;
+		}
+		pos = last.Pos;
+		yaw = last.Yaw;
+		pitch = last.Pitch;
+	}
+
+	private void ShowRemote(Remote r, Vector3 pos, float yaw, float pitch)
 	{
 		if (r.Root != null)
 		{
 			r.Root.SetActive(true);
 		}
-		if (r.Skin != null)
+		if (r.Skin == null)
 		{
-			r.Skin.gameObject.SetActive(true);
-			r.Skin.Dead = false;
-			if (r.Skin.PlayerRagdoll != null)
-			{
-				r.Skin.PlayerRagdoll.Deactive();
-			}
-			r.Skin.SetPosition(pos);
-			r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
-			r.Skin.PhotonPosition = pos;
-			r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
+			return;
 		}
+		r.Skin.gameObject.SetActive(true);
+		r.Skin.Dead = false;
+		if (r.Skin.PlayerRagdoll != null)
+		{
+			r.Skin.PlayerRagdoll.Deactive();
+		}
+		r.ClearSamples();
+		RemoteSample sample = default(RemoteSample);
+		sample.Time = Time.unscaledTime;
+		sample.Pos = pos;
+		sample.Yaw = yaw;
+		sample.Pitch = pitch;
+		r.AddSample(sample);
+		r.Position = pos;
+		r.Yaw = yaw;
+		r.Pitch = pitch;
+		r.Skin.SetPosition(pos);
+		r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
 	}
 
 	private void HideRemote(Remote r)
@@ -348,6 +786,7 @@ public sealed class NetPlayers : MonoBehaviour
 		{
 			r.Root.SetActive(false);
 		}
+		r.ClearSamples();
 	}
 
 	private void ApplyRemoteWeapon(Remote r, byte slot, int weaponId, int skinId)
@@ -404,32 +843,183 @@ public sealed class NetPlayers : MonoBehaviour
 		}
 	}
 
-	public void OnShot(ushort id, byte slot, Vector3 origin, Vector3 dir, Vector3 hit, int weaponId = 0, int skinId = 0)
+	/// <summary>Server-authoritative ammo for the local player.</summary>
+	public void OnWeaponState(byte slot, int mag, int reserve, int magMax, bool reloading, int reloadEndMs, int weaponId)
 	{
-		Remote r;
-		if (!_remotes.TryGetValue(id, out r) || r.Skin == null || !r.Alive)
+		NetClient client = NetClient.Instance;
+		if (client == null || !client.IsReady || client.LocalSession)
+		{
+			return;
+		}
+		int localSlot = -1;
+		if (_local != null && _local.PlayerWeapon != null)
+		{
+			localSlot = (int)_local.PlayerWeapon.SelectedWeapon - 1;
+		}
+		if (localSlot != slot)
 		{
 			return;
 		}
 		try
 		{
-			if (dir.sqrMagnitude > 0.001f)
+			if (UIGameManager.instance != null)
 			{
-				float shotYaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
-				r.Skin.SetRotation(new Vector3(0f, shotYaw, 0f));
+				if (magMax <= 0)
+				{
+					UIGameManager.SetAmmoLabel(0, -1);
+				}
+				else
+				{
+					UIGameManager.SetAmmoLabel(mag, magMax);
+				}
 			}
-			if (weaponId > 0 || slot != r.WeaponSlot)
+			if (_local != null && _local.PlayerWeapon != null && !reloading && !_local.PlayerWeapon.isReload)
 			{
-				r.WeaponSlot = slot;
-				r.WeaponId = weaponId;
-				r.WeaponSkinId = skinId;
-				ApplyRemoteWeapon(r, slot, weaponId, skinId);
+				PlayerWeapons.WeaponData data = _local.PlayerWeapon.GetWeaponData((WeaponTypeList)(slot + 1));
+				if (data != null && data.Enabled && magMax > 0)
+				{
+					data.Ammo = mag;
+				}
 			}
-			r.Skin.Fire();
 		}
 		catch (Exception e)
 		{
-			Debug.LogWarning("[Net] remote shot: " + e.Message);
+			Debug.LogWarning("[Net] weapon state: " + e.Message);
+		}
+	}
+
+	public void OnShot(ushort id, byte slot, Vector3 origin, Vector3 dir, Vector3 hit, int weaponId = 0, int skinId = 0)
+	{
+		Remote r;
+		if (_remotes.TryGetValue(id, out r) && r.Skin != null && r.Alive)
+		{
+			try
+			{
+				if (weaponId > 0 || slot != r.WeaponSlot)
+				{
+					r.WeaponSlot = slot;
+					r.WeaponId = weaponId;
+					r.WeaponSkinId = skinId;
+					ApplyRemoteWeapon(r, slot, weaponId, skinId);
+				}
+				r.Skin.Fire();
+			}
+			catch (Exception e)
+			{
+				Debug.LogWarning("[Net] remote shot: " + e.Message);
+			}
+		}
+		if (dir.sqrMagnitude > 0.001f)
+		{
+			DrawTracer(origin, hit);
+		}
+	}
+
+	private void DrawTracer(Vector3 origin, Vector3 end)
+	{
+		if ((end - origin).sqrMagnitude < 0.0025f)
+		{
+			return;
+		}
+		LineRenderer line = GetTracerLine();
+		if (line == null)
+		{
+			return;
+		}
+		line.gameObject.SetActive(true);
+		line.SetPosition(0, origin);
+		line.SetPosition(1, end);
+		float now = Time.unscaledTime;
+		for (int i = 0; i < _tracers.Count; i++)
+		{
+			if (_tracers[i].Line == line)
+			{
+				_tracers[i].EndTime = now + 0.08f;
+				return;
+			}
+		}
+	}
+
+	private LineRenderer GetTracerLine()
+	{
+		float now = Time.unscaledTime;
+		for (int i = 0; i < _tracers.Count; i++)
+		{
+			if (!_tracers[i].Root.activeSelf || now >= _tracers[i].EndTime)
+			{
+				_tracers[i].Root.SetActive(true);
+				return _tracers[i].Line;
+			}
+		}
+		if (_tracers.Count >= MaxTracers)
+		{
+			return _tracers[0].Line;
+		}
+		Material material = GetTracerMaterial();
+		if (material == null)
+		{
+			return null;
+		}
+		GameObject go = new GameObject("NetTracer");
+		go.transform.SetParent(base.transform, false);
+		LineRenderer line = go.AddComponent<LineRenderer>();
+		line.useWorldSpace = true;
+		line.positionCount = 2;
+		line.startWidth = 0.03f;
+		line.endWidth = 0.01f;
+		line.numCapVertices = 0;
+		line.material = material;
+		line.shadowCastingMode = ShadowCastingMode.Off;
+		line.receiveShadows = false;
+		line.startColor = new Color(1f, 0.9f, 0.5f, 0.9f);
+		line.endColor = new Color(1f, 0.55f, 0.15f, 0f);
+		Tracer tracer = new Tracer();
+		tracer.Root = go;
+		tracer.Line = line;
+		tracer.EndTime = now + 0.08f;
+		_tracers.Add(tracer);
+		return line;
+	}
+
+	private Material GetTracerMaterial()
+	{
+		if (_tracerMaterial != null || _tracerMaterialTried)
+		{
+			return _tracerMaterial;
+		}
+		_tracerMaterialTried = true;
+		Shader shader = Resources.Load<Shader>("shaders/Unlit - Transparent Colored");
+		if (shader == null)
+		{
+			shader = Shader.Find("Unlit/Transparent Colored");
+		}
+		if (shader == null)
+		{
+			shader = Shader.Find("Sprites/Default");
+		}
+		if (shader == null)
+		{
+			Debug.LogWarning("[Net] tracer shader not found");
+			return null;
+		}
+		_tracerMaterial = new Material(shader);
+		_tracerMaterial.mainTexture = Texture2D.whiteTexture;
+		return _tracerMaterial;
+	}
+
+	private void UpdateTracers()
+	{
+		if (_tracers.Count == 0)
+		{
+			return;
+		}
+		float now = Time.unscaledTime;
+		for (int i = 0; i < _tracers.Count; i++)
+		{
+			if (_tracers[i].Root != null && _tracers[i].Root.activeSelf && now >= _tracers[i].EndTime)
+			{
+				_tracers[i].Root.SetActive(false);
+			}
 		}
 	}
 
@@ -463,18 +1053,12 @@ public sealed class NetPlayers : MonoBehaviour
 		r.MaxHealth = maxHealth;
 		r.WeaponSlot = -1;
 		r.WeaponId = -1;
-		r.Position = pos;
-		r.Yaw = yaw;
-		ShowRemote(r, pos, yaw);
+		ShowRemote(r, pos, yaw, 0f);
 		if (r.Skin != null)
 		{
 			r.Skin.PlayerTeam = (Team)team;
 			r.Skin.PlayerSkinID = zombie ? 99 : 0;
 			r.Skin.UpdateSkin();
-			r.Skin.SetPosition(pos);
-			r.Skin.SetRotation(new Vector3(0f, yaw, 0f));
-			r.Skin.PhotonPosition = pos;
-			r.Skin.PhotonRotation = Quaternion.Euler(0f, yaw, 0f);
 			r.Skin.SetMove(0f);
 		}
 		Debug.Log("[Net] remote " + id + " respawn team=" + team + " zombie=" + zombie + " hp=" + health + " pos=(" + Fmt(pos) + ")");
@@ -638,6 +1222,11 @@ public sealed class NetPlayers : MonoBehaviour
 		remote.Skin = skin;
 		remote.Position = pos;
 		remote.Yaw = yaw;
+		RemoteSample sample = default(RemoteSample);
+		sample.Time = Time.unscaledTime;
+		sample.Pos = pos;
+		sample.Yaw = yaw;
+		remote.AddSample(sample);
 		_remotes[id] = remote;
 		Debug.Log("[Net] remote " + id + " spawned at (" + Fmt(pos) + ")");
 		VlalLog.Info("remote spawn id=" + id + " pos=(" + Fmt(pos) + ") skin=" + (skin != null) + " renderer=" + (skin.PlayerRenderer != null) + " enabled=" + (skin.PlayerRenderer != null && skin.PlayerRenderer.enabled) + " active=" + skin.gameObject.activeInHierarchy + " atlas=" + (skin.PlayerAtlas != null));
