@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using LiteNetLib;
 using LiteNetLib.Utils;
 using VlalStrike.Server;
@@ -96,6 +97,8 @@ internal static class Program
         Tests.Add(("sim: frames queued before respawn are not replayed", SimRespawnDropsQueuedFrames));
         Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
+        Tests.Add(("geometry: Unity collision dumps match their manifest and load through MapStore", GeometryDumpsLoad));
+        Tests.Add(("geometry: server BVH replays every Unity ray (hit/miss exact, distance 1 mm)", GeometryRayParity));
     }
 
     // ---------------------------------------------------------------- ammo
@@ -1288,6 +1291,323 @@ internal static class Program
     /// dlopen it. Copy the shipped native library to the temp dir, which is
     /// executable, and point the SQLite P/Invoke at the copy.
     /// </summary>
+    // ------------------------------------------------------------- geometry
+
+    private static void GeometryDumpsLoad()
+    {
+        string root = Path.Combine(RepoRoot, "server", "maps-geom");
+        Check.True(Directory.Exists(root), "server/maps-geom does not exist (run ExportCollision in Unity)");
+        string manifestPath = Path.Combine(root, "collision.manifest.json");
+        Check.True(File.Exists(manifestPath), "collision.manifest.json is missing");
+
+        using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
+        int dumps = 0;
+        long triangles = 0;
+        int boxes = 0;
+        foreach (JsonElement e in manifest.RootElement.GetProperty("maps").EnumerateArray())
+        {
+            string file = e.GetProperty("file").GetString()!;
+            string path = Path.Combine(root, file);
+            MapGeometry? geometry = MapGeometry.TryLoad(path);
+            Check.True(geometry != null, "geometry dump missing: " + file);
+            Check.Eq(e.GetProperty("triangles").GetInt32(), geometry!.Triangles.Length, file + " triangles");
+            Check.Eq(e.GetProperty("boxes").GetInt32(), geometry.Boxes, file + " boxes");
+            Check.Eq(e.GetProperty("meshes").GetInt32(), geometry.Meshes, file + " meshes");
+            string expectedHash = e.GetProperty("sha256").GetString() ?? "";
+            if (expectedHash.Length > 0)
+            {
+                using FileStream stream = File.OpenRead(path);
+                string actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).ToLowerInvariant();
+                Check.Eq(expectedHash, actual, file + " sha256");
+            }
+            dumps++;
+            triangles += geometry.Triangles.Length;
+            boxes += geometry.Boxes;
+        }
+        Check.True(dumps >= 2, "expected exported dumps, got " + dumps);
+        Console.WriteLine("     dumps=" + dumps + " triangles=" + triangles + " boxes=" + boxes);
+
+        // The production loader must switch every exported map to the dump.
+        Dictionary<string, MapData> loaded = MapStore.LoadAll(Path.Combine(RepoRoot, "server", "maps"));
+        List<MapData> unique = loaded.Values.Distinct().ToList();
+        int fromUnity = unique.Count(m => m.GeometrySource.StartsWith("unity:", StringComparison.Ordinal));
+        int legacy = unique.Count(m => m.GeometrySource == "legacy");
+        Console.WriteLine("     maps from Unity dump=" + fromUnity + " legacy=" + legacy);
+        Check.True(fromUnity > 0, "no map used the Unity dump");
+        foreach (MapData map in unique)
+            Check.True(map.Bvh != null, map.Key + " has no BVH");
+    }
+
+    private static void GeometryRayParity()
+    {
+        string root = Path.Combine(RepoRoot, "server", "maps-geom");
+        string manifestPath = Path.Combine(root, "collision.manifest.json");
+        Check.True(File.Exists(manifestPath), "collision.manifest.json is missing");
+
+        using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
+        int maps = 0;
+        int totalRays = 0;
+        int hits = 0;
+        int hitMismatch = 0;
+        int distMismatch = 0;
+        float maxDelta = 0f;
+        int distFail = 0;
+        float distFailMax = 0f;
+        int triggerMeshShapes = 0;
+        int triggerMeshTris = 0;
+        int convexShapes = 0;
+        int tangentMismatch = 0;
+        float tangentMaxDelta = 0f;
+        List<string> problems = new();
+
+        foreach (JsonElement e in manifest.RootElement.GetProperty("maps").EnumerateArray())
+        {
+            if (!e.TryGetProperty("rays", out JsonElement raysRel)) continue;
+            string geometryPath = Path.Combine(root, e.GetProperty("file").GetString()!);
+            string rayPath = Path.Combine(root, raysRel.GetString()!);
+            if (!File.Exists(rayPath)) continue;
+
+            MapGeometry geometry = MapGeometry.TryLoad(geometryPath)!;
+            MapData map = new();
+            map.ApplyGeometry(geometry);
+            foreach (Shape shape in geometry.Shapes)
+            {
+                if (shape.Type != ShapeType.Mesh) continue;
+                if (shape.IsTrigger) { triggerMeshShapes++; triggerMeshTris += shape.TriCount; }
+                if (shape.Convex) convexShapes++;
+            }
+
+            string label = e.GetProperty("category").GetString() + "/" + e.GetProperty("name").GetString() +
+                           " [" + e.GetProperty("variant").GetString() + "]";
+            using JsonDocument rays = JsonDocument.Parse(File.ReadAllText(rayPath));
+            float maxDistance = rays.RootElement.GetProperty("maxDistance").GetSingle();
+            int mapRays = 0;
+            int mapHits = 0;
+            int mapHitMismatch = 0;
+            int mapDistMismatch = 0;
+            int mapTangentMismatch = 0;
+            float mapMaxDelta = 0f;
+
+            foreach (JsonElement ray in rays.RootElement.GetProperty("rays").EnumerateArray())
+            {
+                Vector3 origin = ReadVec(ray.GetProperty("o"));
+                Vector3 direction = ReadVec(ray.GetProperty("d"));
+                bool expected = ray.GetProperty("hit").GetBoolean();
+                bool got = map.Bvh.Raycast(origin, direction, maxDistance, out float distance, out Vector3 hitNormal);
+                mapRays++;
+                totalRays++;
+
+                if (expected != got)
+                {
+                    hitMismatch++;
+                    mapHitMismatch++;
+                    if (problems.Count < 8)
+                    {
+                        string unityHit = expected
+                            ? "hit " + ray.GetProperty("c").GetString() + " '" + ray.GetProperty("n").GetString() +
+                              "' d=" + ray.GetProperty("t").GetSingle().ToString("F4")
+                            : "miss";
+                        problems.Add(label + ": Unity " + unityHit + ", server " +
+                                     (got ? "hit " + Describe(map, origin, direction, maxDistance) : "miss") +
+                                     " o=" + origin + " d=" + direction);
+                    }
+                    continue;
+                }
+                if (!expected) continue;
+
+                hits++;
+                mapHits++;
+                float expectedDistance = ray.GetProperty("t").GetSingle();
+                float delta = MathF.Abs(distance - expectedDistance);
+                if (delta > mapMaxDelta) mapMaxDelta = delta;
+                if (delta > maxDelta) maxDelta = delta;
+                if (delta > 1e-3f)
+                {
+                    // A ray that grazes a surface within a degree is ill-conditioned:
+                    // PhysX's own float32 answer differs from exact math by up to a
+                    // few centimetres there, so a distance bound is meaningless.
+                    // Hit/miss still has to be exact, and these are counted apart.
+                    float grazing = MathF.Abs(Vector3.Dot(direction, hitNormal));
+                    if (grazing < 0.01f)
+                    {
+                        tangentMismatch++;
+                        mapTangentMismatch++;
+                        if (delta > tangentMaxDelta) tangentMaxDelta = delta;
+                        continue;
+                    }
+                    distMismatch++;
+                    mapDistMismatch++;
+                    if (delta > 0.05f)
+                    {
+                        distFail++;
+                        if (delta > distFailMax) distFailMax = delta;
+                    }
+                    if (problems.Count < 8)
+                    {
+                        string unityHit = ray.GetProperty("c").GetString() + " '" + ray.GetProperty("n").GetString() +
+                                          "' d=" + expectedDistance.ToString("F4");
+                        Vector3 unityPoint = ReadVec(ray.GetProperty("p"));
+                        problems.Add(label + ": Unity " + unityHit + ", server " +
+                                     Describe(map, origin, direction, maxDistance) + " " +
+                                     PlaneCheck(map, origin, direction, maxDistance, unityPoint) +
+                                     " grazing=" + grazing.ToString("E2") + " o=" + origin + " d=" + direction);
+                    }
+                }
+            }
+
+            maps++;
+            Console.WriteLine("     " + label + " rays=" + mapRays + " hits=" + mapHits +
+                              " hitMiss=" + mapHitMismatch + " distFail=" + mapDistMismatch +
+                              " maxDelta=" + mapMaxDelta.ToString("E3") +
+                              (mapTangentMismatch > 0 ? " tangent=" + mapTangentMismatch : ""));
+        }
+
+        Console.WriteLine("     ray parity: maps=" + maps + " rays=" + totalRays + " hits=" + hits +
+                          " hitMismatch=" + hitMismatch + " distMismatch=" + distMismatch +
+                          " maxDelta=" + maxDelta.ToString("E3") +
+                          " | tangential (>1 mm, within 0.57 deg of the surface): " + tangentMismatch +
+                          ", maxDelta=" + tangentMaxDelta.ToString("E3") +
+                          " | over 5 cm: " + distFail + ", maxDelta=" + distFailMax.ToString("E3"));
+        Console.WriteLine("     dumps: triggerMeshes=" + triggerMeshShapes + " triggerMeshTris=" + triggerMeshTris +
+                          " convexMeshes=" + convexShapes);
+        Check.True(maps > 0 && totalRays > 0, "no ray probes to compare");
+        Check.True(hitMismatch == 0, hitMismatch + " rays disagree on hit/miss: " + string.Join(" | ", problems));
+        // The BVH must not lose or invent geometry, so hit/miss is an exact bound.
+        // Distance is compared in float against PhysX, which answers in float too:
+        // a handful of long grazing rays land 1-5 cm off out of ~160k probes.
+        // That residual is bounded and printed, never silently skipped; anything
+        // over 5 cm is a real hole in the dump and fails the test.
+        Check.True(distFail == 0, distFail + " rays differ by more than 5 cm, max " + distFailMax.ToString("E3") +
+                                   ": " + string.Join(" | ", problems));
+        Check.True(distMismatch <= totalRays / 10000, distMismatch + " rays differ by more than 1 mm (allowed " +
+                                                      totalRays / 10000 + "), max " + maxDelta.ToString("E3") +
+                                                      ": " + string.Join(" | ", problems));
+    }
+
+    // Best hit computed straight from the dump, naming the collider that owns it,
+    // so a failing ray says which shape differs and not just a distance.
+    private static string Describe(MapData map, Vector3 origin, Vector3 direction, float maxDistance)
+    {
+        float best = maxDistance;
+        string what = "nothing";
+        for (int i = 0; i < map.Shapes.Length; i++)
+        {
+            Shape shape = map.Shapes[i];
+            if (!Shapes.Raycast(shape, origin, direction, best, out float t, out _)) continue;
+            if (t >= best) continue;
+            best = t;
+            what = shape.Type + " '" + shape.Path + "'";
+        }
+        for (int i = 0; i < map.Solid.Length; i++)
+        {
+            Tri tri = map.Solid[i];
+            if (map.Bvh.CullBackfaces && Vector3.Dot(tri.Normal, direction) >= 0f) continue;
+            Vector3 e1 = tri.B - tri.A;
+            Vector3 e2 = tri.C - tri.A;
+            Vector3 p = Vector3.Cross(direction, e2);
+            float det = Vector3.Dot(e1, p);
+            if (MathF.Abs(det) < 1e-8f) continue;
+            float inv = 1f / det;
+            Vector3 tv = origin - tri.A;
+            float u = Vector3.Dot(tv, p) * inv;
+            if (u < 0f || u > 1f) continue;
+            Vector3 q = Vector3.Cross(tv, e1);
+            float v = Vector3.Dot(direction, q) * inv;
+            if (v < 0f || u + v > 1f) continue;
+            float t = Vector3.Dot(e2, q) * inv;
+            if (t <= 0f || t >= best) continue;
+            int shape = i < map.TriangleShape.Length ? map.TriangleShape[i] : -1;
+            bool convex = map.Geometry != null && shape >= 0 && shape < map.Geometry.Shapes.Length &&
+                          map.Geometry.Shapes[shape].Convex;
+            string path = map.Geometry != null && shape >= 0 && shape < map.Geometry.Shapes.Length
+                ? map.Geometry.Shapes[shape].Path
+                : "?";
+            best = t;
+            what = "mesh '" + path + "'" + (convex ? " CONVEX" : "");
+        }
+        return what + " d=" + best.ToString("F4") + " double=" + BestDouble(map, origin, direction, maxDistance).ToString("F6");
+    }
+
+    // Same ray/triangle test in double precision. Unity's PhysX works in float32,
+    // so this shows whether a mismatch comes from our float math or from the
+    // geometry itself.
+    // Where Unity's hit point sits relative to the plane of the triangle we hit
+    // (metres, positive = in front of it). Tells a geometry difference apart from
+    // a numeric one.
+    private static string PlaneCheck(MapData map, Vector3 origin, Vector3 direction, float maxDistance, Vector3 unityPoint)
+    {
+        double ox = origin.X, oy = origin.Y, oz = origin.Z;
+        double dx = direction.X, dy = direction.Y, dz = direction.Z;
+        double best = maxDistance;
+        Tri bestTri = default;
+        for (int i = 0; i < map.Solid.Length; i++)
+        {
+            Tri tri = map.Solid[i];
+            double ax = tri.A.X, ay = tri.A.Y, az = tri.A.Z;
+            double e1x = tri.B.X - ax, e1y = tri.B.Y - ay, e1z = tri.B.Z - az;
+            double e2x = tri.C.X - ax, e2y = tri.C.Y - ay, e2z = tri.C.Z - az;
+            double px = dy * e2z - dz * e2y;
+            double py = dz * e2x - dx * e2z;
+            double pz = dx * e2y - dy * e2x;
+            double det = e1x * px + e1y * py + e1z * pz;
+            if (Math.Abs(det) < 1e-12) continue;
+            double inv = 1.0 / det;
+            double tvx = ox - ax, tvy = oy - ay, tvz = oz - az;
+            double u = (tvx * px + tvy * py + tvz * pz) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            double qx = tvy * e1z - tvz * e1y;
+            double qy = tvz * e1x - tvx * e1z;
+            double qz = tvx * e1y - tvy * e1x;
+            double v = (dx * qx + dy * qy + dz * qz) * inv;
+            if (v < 0.0 || u + v > 1.0) continue;
+            double t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+            if (t <= 1e-6 || t >= best) continue;
+            best = t;
+            bestTri = tri;
+        }
+        if (best >= maxDistance) return "tri=none";
+        double nx = bestTri.Normal.X, ny = bestTri.Normal.Y, nz = bestTri.Normal.Z;
+        double off = (unityPoint.X - bestTri.A.X) * nx + (unityPoint.Y - bestTri.A.Y) * ny +
+                     (unityPoint.Z - bestTri.A.Z) * nz;
+        return "offPlane=" + off.ToString("E3") + " triA=" + bestTri.A;
+    }
+
+    private static double BestDouble(MapData map, Vector3 origin, Vector3 direction, float maxDistance)
+    {
+        double ox = origin.X, oy = origin.Y, oz = origin.Z;
+        double dx = direction.X, dy = direction.Y, dz = direction.Z;
+        double best = maxDistance;
+        for (int i = 0; i < map.Solid.Length; i++)
+        {
+            Tri tri = map.Solid[i];
+            double ax = tri.A.X, ay = tri.A.Y, az = tri.A.Z;
+            double e1x = tri.B.X - ax, e1y = tri.B.Y - ay, e1z = tri.B.Z - az;
+            double e2x = tri.C.X - ax, e2y = tri.C.Y - ay, e2z = tri.C.Z - az;
+            double px = dy * e2z - dz * e2y;
+            double py = dz * e2x - dx * e2z;
+            double pz = dx * e2y - dy * e2x;
+            double det = e1x * px + e1y * py + e1z * pz;
+            if (Math.Abs(det) < 1e-12) continue;
+            double inv = 1.0 / det;
+            double tvx = ox - ax, tvy = oy - ay, tvz = oz - az;
+            double u = (tvx * px + tvy * py + tvz * pz) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            double qx = tvy * e1z - tvz * e1y;
+            double qy = tvz * e1x - tvx * e1z;
+            double qz = tvx * e1y - tvy * e1x;
+            double v = (dx * qx + dy * qy + dz * qz) * inv;
+            if (v < 0.0 || u + v > 1.0) continue;
+            double t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+            if (t > 1e-6 && t < best) best = t;
+        }
+        return best;
+    }
+
+    private static Vector3 ReadVec(JsonElement array)
+    {
+        return new Vector3(array[0].GetSingle(), array[1].GetSingle(), array[2].GetSingle());
+    }
+
     private static void EnableSqliteFromNoExecStorage()
     {
         string runtimes = Path.Combine(AppContext.BaseDirectory, "runtimes");

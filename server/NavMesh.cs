@@ -113,7 +113,7 @@ public sealed class NavMesh
     private const float MaxJumpUp = 1.38f;
     private const float MaxJumpDist = 2.7f;
     private const float MaxDrop = 6f;
-    private const int CacheVersion = 14;
+    private const int CacheVersion = 15;
     private const string CacheMagic = "VLNAV006";
 
     /// <summary>
@@ -257,7 +257,7 @@ public sealed class NavMesh
         List<Node> nodes = new();
         List<int> cache = new();
 
-        foreach (Tri tri in map.Solid)
+        foreach (Tri tri in map.NavSolid)
         {
             if (tri.Normal.Y < 0.5f) continue;
 
@@ -307,7 +307,7 @@ public sealed class NavMesh
         }
 
         // Small platforms can fall between grid points; add triangle centroids too.
-        foreach (Tri tri in map.Solid)
+        foreach (Tri tri in map.NavSolid)
         {
             if (tri.Normal.Y < 0.5f) continue;
             Vector3 center = (tri.A + tri.B + tri.C) / 3f;

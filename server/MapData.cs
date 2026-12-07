@@ -59,6 +59,15 @@ public sealed class MapData
     public int[] ValidSpawns = Array.Empty<int>();
     public Tri[] Solid = Array.Empty<Tri>();
     public Tri[] Triggers = Array.Empty<Tri>();
+    /// <summary>Triangles for navmesh baking: mesh triangles plus box faces.</summary>
+    public Tri[] NavSolid = Array.Empty<Tri>();
+    /// <summary>Primitive colliders (oriented boxes, spheres, capsules) from the Unity dump.</summary>
+    public Shape[] Shapes = Array.Empty<Shape>();
+    /// <summary>For every triangle in Solid, the index of the collider it came from.</summary>
+    public int[] TriangleShape = Array.Empty<int>();
+    /// <summary>"legacy" or the Unity version the geometry was exported from.</summary>
+    public string GeometrySource = "legacy";
+    public MapGeometry? Geometry;
     public TeleportTrigger[] Teleports = Array.Empty<TeleportTrigger>();
     public ClimbVolume[] Climbs = Array.Empty<ClimbVolume>();
     public BlockDef[] Blocks = Array.Empty<BlockDef>();
@@ -128,6 +137,7 @@ public sealed class MapData
         }
 
         map.Bvh = new Bvh(map.Solid);
+        map.NavSolid = map.Solid;
 
         // Some exported maps contain placeholder spawns at (0,0,0) and list
         // them in RandomIndices. Using those puts players inside the floor or
@@ -147,6 +157,82 @@ public sealed class MapData
         map.ValidSpawns = valid.ToArray();
 
         return map;
+    }
+
+    /// <summary>
+    /// Replace the guess-geometry from the legacy .vlmap with the exact shapes
+    /// PhysX uses, as exported from the Unity scene.
+    /// </summary>
+    public void ApplyGeometry(MapGeometry geometry)
+    {
+        Geometry = geometry;
+        GeometrySource = "unity:" + geometry.UnityVersion;
+
+        // Trigger meshes are in the dump (so props can still be inspected) but
+        // they never block a ray or a player: PhysX ignores triggers and the
+        // client raycasts with QueryTriggerInteraction.Ignore. Keeping them in
+        // Solid would put invisible walls in front of every trigger volume.
+        Tri[] dumped = geometry.Triangles;
+        int[] owners = geometry.TriangleShape;
+        List<Tri> solid = new(dumped.Length);
+        List<int> solidOwners = new(dumped.Length);
+        for (int i = 0; i < dumped.Length; i++)
+        {
+            int owner = i < owners.Length ? owners[i] : -1;
+            if (owner >= 0 && owner < geometry.Shapes.Length && geometry.Shapes[owner].IsTrigger) continue;
+            solid.Add(dumped[i]);
+            solidOwners.Add(owner);
+        }
+        Solid = solid.ToArray();
+        TriangleShape = solidOwners.ToArray();
+
+        List<Shape> primitives = new();
+        List<Tri> nav = new(Solid.Length + 256);
+        nav.AddRange(Solid);
+        foreach (Shape shape in geometry.Shapes)
+        {
+            if (shape.IsTrigger) continue;
+            if (shape.Type == ShapeType.Box)
+            {
+                primitives.Add(shape);
+                AddBoxTriangles(nav, shape);
+            }
+            else if (shape.Type == ShapeType.Sphere || shape.Type == ShapeType.Capsule)
+            {
+                primitives.Add(shape);
+            }
+        }
+
+        Shapes = primitives.ToArray();
+        NavSolid = nav.ToArray();
+        Bvh = new Bvh(Solid, Shapes) { CullBackfaces = !geometry.QueriesHitBackfaces };
+    }
+
+    /// <summary>Twelve outward-wound triangles for an oriented box, for navmesh baking only.</summary>
+    private static void AddBoxTriangles(List<Tri> tris, in Shape box)
+    {
+        Vector3 half = Vector3.Abs(box.Size) * 0.5f;
+        Vector3[] p = new Vector3[8];
+        for (int i = 0; i < 8; i++)
+        {
+            Vector3 corner = box.Center + new Vector3(
+                (i & 1) == 0 ? -half.X : half.X,
+                (i & 2) == 0 ? -half.Y : half.Y,
+                (i & 4) == 0 ? -half.Z : half.Z);
+            p[i] = Vector3.Transform(corner, box.Matrix);
+        }
+        AddQuad(tris, p[0], p[2], p[3], p[1]);
+        AddQuad(tris, p[4], p[5], p[7], p[6]);
+        AddQuad(tris, p[0], p[1], p[5], p[4]);
+        AddQuad(tris, p[2], p[6], p[7], p[3]);
+        AddQuad(tris, p[0], p[4], p[6], p[2]);
+        AddQuad(tris, p[1], p[3], p[7], p[5]);
+    }
+
+    private static void AddQuad(List<Tri> tris, Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+    {
+        tris.Add(MakeTri(a, b, c));
+        tris.Add(MakeTri(a, c, d));
     }
 
     public int[] SpawnOrder(int team)
@@ -209,7 +295,7 @@ public sealed class MapData
         return false;
     }
 
-    private static Tri MakeTri(Vector3 a, Vector3 b, Vector3 c)
+    internal static Tri MakeTri(Vector3 a, Vector3 b, Vector3 c)
     {
         Vector3 n = Vector3.Cross(b - a, c - a);
         if (n.LengthSquared() > 1e-12f) n = Vector3.Normalize(n);
@@ -234,9 +320,26 @@ public static class MapStore
 {
     public static Dictionary<string, MapData> LoadAll(string root)
     {
+        return LoadAll(root, null);
+    }
+
+    /// <summary>
+    /// Load every .vlmap plus, when available, the exact Unity collision dump
+    /// from <paramref name="geometryRoot"/>. Maps without a dump keep the legacy
+    /// triangle soup and are logged, so a partially exported set still runs.
+    /// </summary>
+    public static Dictionary<string, MapData> LoadAll(string root, string? geometryRoot)
+    {
         Dictionary<string, MapData> maps = new(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException("maps directory not found: " + root);
+
+        string geometryDir = geometryRoot ?? DefaultGeometryDir(root);
+        bool haveGeometry = Directory.Exists(geometryDir);
+        int fromUnity = 0;
+        int legacy = 0;
+        if (!haveGeometry)
+            Console.WriteLine("geometry: no Unity dump at " + geometryDir + ", server keeps legacy vlmap triangles");
 
         foreach (string path in Directory.EnumerateFiles(root, "*.vlmap", SearchOption.AllDirectories))
         {
@@ -247,6 +350,8 @@ public static class MapStore
                 map.Variant = zombie ? "zombie" : "default";
                 map.Key = Key(map.Category, map.Name, zombie);
                 LoadProps(map, path);
+                if (TryApplyGeometry(map, geometryDir)) fromUnity++;
+                else legacy++;
                 maps[map.Key] = map;
                 if (!zombie)
                 {
@@ -265,7 +370,64 @@ public static class MapStore
             }
         }
         MapTriggers.Load(root, maps);
+        Console.WriteLine($"geometry: {fromUnity} maps from Unity dump, {legacy} legacy");
         return maps;
+    }
+
+    public static string DefaultGeometryDir(string mapsRoot)
+    {
+        string full = Path.GetFullPath(mapsRoot);
+        string? parent = Path.GetDirectoryName(full.TrimEnd(Path.DirectorySeparatorChar));
+        if (parent == null) return Path.Combine(full, "maps-geom");
+        return Path.Combine(parent, "maps-geom");
+    }
+
+    private static bool TryApplyGeometry(MapData map, string geometryDir)
+    {
+        if (!Directory.Exists(geometryDir)) return false;
+        string path = Path.Combine(geometryDir, MapGeometry.FileName(map.Category, map.Name, map.Variant));
+        MapGeometry? geometry = null;
+        try
+        {
+            geometry = MapGeometry.TryLoad(path);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("geometry: " + map.Key + " dump is broken (" + ex.Message + "), legacy geometry");
+            return false;
+        }
+
+        if (geometry == null && map.Variant != "default")
+        {
+            string fallback = Path.Combine(geometryDir, MapGeometry.FileName(map.Category, map.Name, "default"));
+            try
+            {
+                geometry = MapGeometry.TryLoad(fallback);
+                if (geometry != null)
+                    Console.WriteLine("geometry: " + map.Key + " has no '" + map.Variant + "' dump, using the default dump");
+            }
+            catch
+            {
+                geometry = null;
+            }
+        }
+
+        if (geometry == null)
+        {
+            Console.WriteLine("geometry: " + map.Key + " has no Unity dump, legacy geometry");
+            return false;
+        }
+
+        if (!geometry.Name.Equals(map.Name, StringComparison.OrdinalIgnoreCase) ||
+            !geometry.Category.Equals(map.Category, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("geometry: " + map.Key + " dump belongs to " +
+                              geometry.Category + "/" + geometry.Name + ", ignored");
+            return false;
+        }
+
+        map.ApplyGeometry(geometry);
+        return true;
     }
 
     public static string Key(string category, string name, bool zombie)
