@@ -515,66 +515,79 @@ public sealed class NavMesh
         int cellRadius = (int)MathF.Ceiling(9f / Step);
         List<CampSpot> candidates = new(nodes.Length / stride + 8);
 
-        for (int i = 0; i < nodes.Length; i += stride)
+        // Строгие фильтры (главный компонент + достижимость от спавна) на
+        // фрагментированной карте могут выкосить всё: Office/Pool оставались
+        // без кемпов вовсе. Поэтому три прохода: строгий, без достижимости,
+        // затем с ослабленным порогом компонента — но только если строгий
+        // не дал достаточного выбора.
+        for (int pass = 0; ; pass++)
         {
-            if (compSize[Find(i)] < minComp) continue;
-            if (spawnReach != null && !BitHas(spawnReach, nav.ComponentOf(i))) continue;
-            Vector3 pos = nodes[i].Pos;
-            int degree = 0;
-            foreach (Link link in nodes[i].Links)
-                if (link.Kind != LinkKind.Teleport && link.Kind != LinkKind.Climb) degree++;
-            if (degree < 2 || degree > 11) continue;
-
-            Vector3 eye = pos + new Vector3(0f, 1.15f, 0f);
-            int cover = 0, open = 0;
-            for (int d = 0; d < 12; d++)
+            for (int i = 0; i < nodes.Length; i += stride)
             {
-                float a = d * (MathF.PI / 6f);
-                Vector3 dir = new(MathF.Sin(a), 0f, MathF.Cos(a));
-                if (map.Bvh.Raycast(eye, dir, 16f, out float hit, out _))
-                {
-                    if (hit < 4.5f) cover++;
-                }
-                else open++;
-            }
+                if (compSize[Find(i)] < minComp) continue;
+                if (spawnReach != null && !BitHas(spawnReach, nav.ComponentOf(i))) continue;
+                Vector3 pos = nodes[i].Pos;
+                int degree = 0;
+                foreach (Link link in nodes[i].Links)
+                    if (link.Kind == LinkKind.Walk) degree++;
+                if (degree < 2 || degree > 11) continue;
 
-            int cx = (int)MathF.Round(pos.X / Step);
-            int cz = (int)MathF.Round(pos.Z / Step);
-            float sumY = 0f;
-            int nearby = 0, space = 0;
-            for (int dx = -cellRadius; dx <= cellRadius; dx++)
-            {
-                for (int dz = -cellRadius; dz <= cellRadius; dz++)
+                Vector3 eye = pos + new Vector3(0f, 1.15f, 0f);
+                int cover = 0, open = 0;
+                for (int d = 0; d < 12; d++)
                 {
-                    if (!nav._byXZ.TryGetValue((cx + dx, cz + dz), out List<int>? list)) continue;
-                    foreach (int j in list)
+                    float a = d * (MathF.PI / 6f);
+                    Vector3 dir = new(MathF.Sin(a), 0f, MathF.Cos(a));
+                    if (map.Bvh.Raycast(eye, dir, 16f, out float hit, out _))
                     {
-                        if (j == i) continue;
-                        Vector3 q = nodes[j].Pos;
-                        float ddx = q.X - pos.X, ddz = q.Z - pos.Z;
-                        float hd2 = ddx * ddx + ddz * ddz;
-                        if (hd2 > 81f) continue;
-                        sumY += q.Y;
-                        nearby++;
-                        if (hd2 <= 6.25f && MathF.Abs(q.Y - pos.Y) < 1.2f) space++;
+                        if (hit < 4.5f) cover++;
+                    }
+                    else open++;
+                }
+
+                int cx = (int)MathF.Round(pos.X / Step);
+                int cz = (int)MathF.Round(pos.Z / Step);
+                float sumY = 0f;
+                int nearby = 0, space = 0;
+                for (int dx = -cellRadius; dx <= cellRadius; dx++)
+                {
+                    for (int dz = -cellRadius; dz <= cellRadius; dz++)
+                    {
+                        if (!nav._byXZ.TryGetValue((cx + dx, cz + dz), out List<int>? list)) continue;
+                        foreach (int j in list)
+                        {
+                            if (j == i) continue;
+                            Vector3 q = nodes[j].Pos;
+                            float ddx = q.X - pos.X, ddz = q.Z - pos.Z;
+                            float hd2 = ddx * ddx + ddz * ddz;
+                            if (hd2 > 81f) continue;
+                            sumY += q.Y;
+                            nearby++;
+                            if (hd2 <= 6.25f && MathF.Abs(q.Y - pos.Y) < 1.2f) space++;
+                        }
                     }
                 }
+
+                float height = nearby > 0 ? pos.Y - sumY / nearby : 0f;
+                float coverFrac = cover / 12f;
+                float openFrac = open / 12f;
+
+                float coverScore = 4.5f * MathF.Exp(-MathF.Pow((coverFrac - 0.30f) / 0.18f, 2f));
+                float openScore = 3.0f * Math.Clamp((openFrac - 0.22f) / 0.55f, 0f, 1f);
+                float heightScore = Math.Clamp(height, -3f, 10f) * 1.1f;
+                float chokeScore = degree <= 2 ? 2.5f : degree <= 4 ? 1.2f : degree <= 6 ? 0f : -2f;
+                float spaceScore = space >= 2 ? (space <= 14 ? 1.5f : 0.4f) : -1.2f;
+                float shapePenalty = coverFrac > 0.75f ? -2.5f : 0f;
+                float exposedPenalty = coverFrac < 0.12f ? -2.0f : 0f;
+                float score = coverScore + openScore + heightScore + chokeScore + spaceScore + shapePenalty + exposedPenalty;
+
+                candidates.Add(new CampSpot { Node = i, Score = score, Cover = coverFrac, Open = openFrac, Height = height });
             }
 
-            float height = nearby > 0 ? pos.Y - sumY / nearby : 0f;
-            float coverFrac = cover / 12f;
-            float openFrac = open / 12f;
-
-            float coverScore = 4.5f * MathF.Exp(-MathF.Pow((coverFrac - 0.30f) / 0.18f, 2f));
-            float openScore = 3.0f * Math.Clamp((openFrac - 0.22f) / 0.55f, 0f, 1f);
-            float heightScore = Math.Clamp(height, -3f, 10f) * 1.1f;
-            float chokeScore = degree <= 2 ? 2.5f : degree <= 4 ? 1.2f : degree <= 6 ? 0f : -2f;
-            float spaceScore = space >= 2 ? (space <= 14 ? 1.5f : 0.4f) : -1.2f;
-            float shapePenalty = coverFrac > 0.75f ? -2.5f : 0f;
-            float exposedPenalty = coverFrac < 0.12f ? -2.0f : 0f;
-            float score = coverScore + openScore + heightScore + chokeScore + spaceScore + shapePenalty + exposedPenalty;
-
-            candidates.Add(new CampSpot { Node = i, Score = score, Cover = coverFrac, Open = openFrac, Height = height });
+            if (candidates.Count >= 24 || pass >= 2) break;
+            if (spawnReach != null) spawnReach = null;
+            else minComp = Math.Min(minComp, 200);
+            candidates.Clear();
         }
 
         candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
