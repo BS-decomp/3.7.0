@@ -65,6 +65,9 @@ public sealed class MapData
     public Shape[] Shapes = Array.Empty<Shape>();
     /// <summary>For every triangle in Solid, the index of the collider it came from.</summary>
     public int[] TriangleShape = Array.Empty<int>();
+
+    /// <summary>Per Solid triangle: belongs to a solid body, back-face cull skipped.</summary>
+    public bool[] TwoSided = Array.Empty<bool>();
     /// <summary>"legacy" or the Unity version the geometry was exported from.</summary>
     public string GeometrySource = "legacy";
     public MapGeometry? Geometry;
@@ -174,17 +177,78 @@ public sealed class MapData
         // Solid would put invisible walls in front of every trigger volume.
         Tri[] dumped = geometry.Triangles;
         int[] owners = geometry.TriangleShape;
+
+        // PhysX cooks MeshCollider.convex into the hull of its vertices, not
+        // into the triangle soup, so a football's panels would otherwise give
+        // hits a few millimetres too late. Rebuild the hull here and mark its
+        // triangles as two-sided: a solid convex body is always entered through
+        // its outer surface, no matter which way the dump wound the facets.
+        Dictionary<int, List<Tri>> convexHulls = new();
+        for (int s = 0; s < geometry.Shapes.Length; s++)
+        {
+            Shape convex = geometry.Shapes[s];
+            if (!convex.Convex || convex.Type != ShapeType.Mesh || convex.IsTrigger) continue;
+            int from = convex.TriStart;
+            int to = Math.Min(dumped.Length, from + convex.TriCount);
+            if (to <= from) continue;
+            List<Vector3> points = new((to - from) * 3);
+            for (int i = from; i < to; i++)
+            {
+                points.Add(dumped[i].A);
+                points.Add(dumped[i].B);
+                points.Add(dumped[i].C);
+            }
+            if (ConvexHull.TryBuild(points, out List<Tri> hull))
+            {
+                // Contact resolution trusts the stored normal, so a facet whose
+                // normal points into the body would push the player back out of
+                // the room instead of along the surface. Face every hull facet
+                // away from the shape's centre before it reaches the BVH.
+                Vector3 centre = Vector3.Zero;
+                foreach (Tri tri in hull) centre += (tri.A + tri.B + tri.C) / 3f;
+                centre /= hull.Count;
+                int flipped = 0;
+                for (int i = 0; i < hull.Count; i++)
+                {
+                    Tri tri = hull[i];
+                    Vector3 middle = (tri.A + tri.B + tri.C) / 3f;
+                    if (Vector3.Dot(tri.Normal, middle - centre) < 0f)
+                    {
+                        hull[i] = MakeTri(tri.A, tri.C, tri.B);
+                        flipped++;
+                    }
+                }
+                if (flipped > 0) Console.WriteLine("geometry: convex hull of " + convex.Path + " flipped " + flipped + "/" + hull.Count + " facets");
+                convexHulls[s] = hull;
+            }
+            else Console.WriteLine("geometry: convex hull failed for " + convex.Path + ", keeping raw triangles");
+        }
+
         List<Tri> solid = new(dumped.Length);
         List<int> solidOwners = new(dumped.Length);
+        List<bool> solidTwoSided = new(dumped.Length);
         for (int i = 0; i < dumped.Length; i++)
         {
             int owner = i < owners.Length ? owners[i] : -1;
             if (owner >= 0 && owner < geometry.Shapes.Length && geometry.Shapes[owner].IsTrigger) continue;
+            if (owner >= 0 && convexHulls.ContainsKey(owner)) continue; // replaced below
             solid.Add(dumped[i]);
             solidOwners.Add(owner);
+            solidTwoSided.Add(owner >= 0 && owner < geometry.Shapes.Length && geometry.Shapes[owner].Convex);
         }
+        foreach (KeyValuePair<int, List<Tri>> entry in convexHulls)
+        {
+            foreach (Tri tri in entry.Value)
+            {
+                solid.Add(tri);
+                solidOwners.Add(entry.Key);
+                solidTwoSided.Add(true);
+            }
+        }
+
         Solid = solid.ToArray();
         TriangleShape = solidOwners.ToArray();
+        TwoSided = solidTwoSided.ToArray();
 
         List<Shape> primitives = new();
         List<Tri> nav = new(Solid.Length + 256);
@@ -205,7 +269,7 @@ public sealed class MapData
 
         Shapes = primitives.ToArray();
         NavSolid = nav.ToArray();
-        Bvh = new Bvh(Solid, Shapes) { CullBackfaces = !geometry.QueriesHitBackfaces };
+        Bvh = new Bvh(Solid, Shapes, TwoSided) { CullBackfaces = !geometry.QueriesHitBackfaces };
     }
 
     /// <summary>Twelve outward-wound triangles for an oriented box, for navmesh baking only.</summary>
