@@ -113,7 +113,7 @@ public sealed class NavMesh
     private const float MaxJumpUp = 1.38f;
     private const float MaxJumpDist = 2.7f;
     private const float MaxDrop = 6f;
-    private const int CacheVersion = 13;
+    private const int CacheVersion = 14;
     private const string CacheMagic = "VLNAV006";
 
     /// <summary>
