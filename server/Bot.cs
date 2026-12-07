@@ -4259,12 +4259,18 @@ public static class Bot
             _minTarget = Math.Max(1, minTarget);
             _maxTarget = Math.Max(_minTarget, Math.Min(maxTarget, Math.Max(1, clients.Count)));
             _targetRooms = Math.Clamp(rooms, 1, 64);
+            IReadOnlyList<string> tdmMaps = ModeMaps(GameMode.Tdm);
+            IReadOnlyList<string> zombieMaps = ModeMaps(GameMode.Zombie);
             _zombieRooms = Math.Clamp((int)MathF.Round(_targetRooms * 0.4f), 1, _targetRooms);
+            // A map set without zombie variants must not waste every room
+            // attempt on a mode that cannot open; shift those rooms to tdm.
+            if (zombieMaps.Count == 0) _zombieRooms = 0;
+            else if (tdmMaps.Count == 0) _zombieRooms = _targetRooms;
             _tdmRooms = _targetRooms - _zombieRooms;
             _target = _minTarget + _rng.Next(_maxTarget - _minTarget + 1);
             TargetNow = _target;
-            RefillQueue(_tdmQueue, ModeMaps(GameMode.Tdm));
-            RefillQueue(_zombieQueue, ModeMaps(GameMode.Zombie));
+            RefillQueue(_tdmQueue, tdmMaps);
+            RefillQueue(_zombieQueue, zombieMaps);
             Console.WriteLine($"[auto] target {_target} bots, {_targetRooms} rooms ({_tdmRooms} tdm + {_zombieRooms} zombie), {_maxTarget} clients");
         }
 
@@ -4396,7 +4402,7 @@ public static class Bot
                 }
                 else if (needZombie) makeZombie = true;
                 else if (needTdm) makeZombie = false;
-                else makeZombie = _rng.NextDouble() < 0.4;
+                else makeZombie = _zombieRooms > 0 && _rng.NextDouble() < 0.4;
 
                 BotClient? creator = FindFreeClient();
                 if (creator != null)
