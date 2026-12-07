@@ -45,9 +45,21 @@ public sealed class Player
     public float Yaw;
     public float Pitch;
     public bool Grounded;
+    /// <summary>
+    /// Where this body stood on the last few ticks, used to rewind shots to
+    /// what the shooter actually saw (server/PositionHistory.cs).
+    /// </summary>
+    public readonly PositionHistory History = new();
+    /// <summary>
+    /// Forces the lag-compensation window for this body, in seconds. Negative
+    /// means "use the measured ping"; tests and admin tools set it explicitly.
+    /// </summary>
+    public float RewindOverrideSeconds = -1f;
     public bool Alive;
     public int Health;
     public int MaxHealth = 100;
+    /// <summary>Tick on which the magazine finished reloading (trigger is dead that tick).</summary>
+    public uint ReloadDoneTick = uint.MaxValue;
     public int WeaponSlot = 2;
     public int WeaponId;
     public int WeaponSkinId;
@@ -152,6 +164,13 @@ public sealed class Room
     public const float MaxAccuracy = 90f;
     public const float AccuracyFloor = 5f;
     public const float AccuracyDecaySeconds = 1f;
+    /// <summary>
+    /// NetPlayers.RemoteDelay: the client renders remote bodies 100 ms behind
+    /// its own clock. Shots are rewound by this plus the network trip.
+    /// </summary>
+    public const float ClientRenderDelay = 0.1f;
+    /// <summary>Hard cap on lag compensation: nobody gets more than 350 ms.</summary>
+    public const float MaxRewind = 0.35f;
     /// <summary>Client SetAccuracy/Fire multiply the table value by 1.5.</summary>
     public const float AccuracyScale = 1.5f;
 
@@ -195,6 +214,9 @@ public sealed class Room
     private float _nextPlayersAt;
     // Per-tick buffer for the v7 input frames (at most 8 per player per tick).
     private readonly InputFrame[] _inputFrames = new InputFrame[PlayerInputQueue.MaxPerTick];
+    // Shots are resolved after every body has moved and been recorded, so the
+    // rewind sees this tick's positions and not half of them.
+    private readonly List<Player> _pendingFire = new(64);
 
     public Room(int id, string name, string password, GameMode mode, MapData map, int maxPlayers,
         float now, Db db, IReadOnlyList<MapData> rotation)
@@ -438,11 +460,15 @@ public sealed class Room
                     ApplyMovement(p, now, dt);
                 }
 
+                // Where this body is right now: lag compensation rewinds shots
+                // to the sample that matches what the shooter's screen showed.
+                p.History.Record(now, p.Position, p.Grounded);
+
                 int slot = SlotOf(p);
                 // Crosshair cools down on server time, so a client that never
                 // draws or never fires cannot keep a laser-accurate spread.
-                DecayAccuracy(p, dt);
-                if ((p.Buttons & Protocol.BtnFire) != 0) TryFire(p, now);
+                DecayAccuracy(p, dt, WeaponFor(p, slot));
+                if ((p.Buttons & Protocol.BtnFire) != 0) _pendingFire.Add(p);
                 if ((p.Buttons & Protocol.BtnReload) != 0) StartReload(p, now);
 
                 // Only the slot the player is holding can finish a reload:
@@ -461,6 +487,20 @@ public sealed class Room
                     SendCorrection(p, DeliveryMethod.Unreliable);
                 }
             }
+        }
+
+        if (_pendingFire.Count > 0)
+        {
+            // Every body is at its tick position and in the history now, so a
+            // shot is resolved against one consistent world.
+            foreach (Player shooter in _pendingFire)
+            {
+                // A trigger held through a reload does not spend the round the
+                // reload just put in: the client fires on its next frame.
+                if (shooter.ReloadDoneTick == TickCount) continue;
+                TryFire(shooter, now);
+            }
+            _pendingFire.Clear();
         }
 
         if (now >= _nextPlayersAt)
@@ -1028,6 +1068,20 @@ public sealed class Room
         return new Vector2(half / 1600f, half / 960f);
     }
 
+    /// <summary>
+    /// Largest angle a resting shot of this weapon can leave the crosshair
+    /// centre by, in degrees. This is the cone the player actually sees
+    /// (UICrosshair offsets 1600x960 over a 60 degree 16:9 camera), so it is
+    /// also the cone bots must obey and the bound a shot is validated against.
+    /// </summary>
+    public static float MaxSpreadDegrees(WeaponInfo weapon)
+    {
+        Vector2 spread = CrosshairSpread(RestAccuracy(weapon));
+        float horizontal = MathF.Atan(spread.X * HorizontalPerViewport) * (180f / MathF.PI);
+        float vertical = MathF.Atan(spread.Y * VerticalPerViewport) * (180f / MathF.PI);
+        return MathF.Max(horizontal, vertical);
+    }
+
     /// <summary>One random pellet offset applied to yaw/pitch, in degrees.</summary>
     private (float Yaw, float Pitch) RollSpread(float accuracy)
     {
@@ -1058,18 +1112,31 @@ public sealed class Room
     /// to 5 over Duration = 1 s. Approximated as a linear slide over a second;
     /// it never goes below 5, matching the client tween end value.
     /// </summary>
-    public static void DecayAccuracy(Player p, float dt)
+    public static void DecayAccuracy(Player p, float dt, WeaponInfo weapon)
     {
         if (dt <= 0f) return;
-        if (p.Accuracy <= AccuracyFloor)
+        float rest = RestAccuracy(weapon);
+        if (p.Accuracy <= rest)
         {
-            p.Accuracy = AccuracyFloor;
+            p.Accuracy = rest;
             return;
         }
-        // Linear, not exponential: the client tween goes from the value at the
-        // last shot down to 5 over exactly Duration seconds.
-        float step = (p.AccuracyFrom - AccuracyFloor) * (dt / AccuracyDecaySeconds);
-        p.Accuracy = MathF.Max(AccuracyFloor, p.Accuracy - step);
+        // Linear, not exponential: the client tween slides from the value at
+        // the last shot down to the drawn weapon's own resting value.
+        float step = (p.AccuracyFrom - rest) * (dt / AccuracyDecaySeconds);
+        p.Accuracy = MathF.Max(rest, p.Accuracy - step);
+    }
+
+    /// <summary>
+    /// Where the crosshair comes to rest for this weapon. The client's
+    /// UICrosshair.Start tweens to a fixed 5, but SetAccuracy (called when the
+    /// gun is drawn) retargets that tween to Accuracy * 1.5, so a resting AWP
+    /// sits at 60 and a resting AK at 5. Using one flat floor for every weapon
+    /// made the server fire far tighter than the crosshair the player sees.
+    /// </summary>
+    public static float RestAccuracy(WeaponInfo weapon)
+    {
+        return MathF.Max(AccuracyFloor, weapon.Accuracy * AccuracyScale);
     }
 
     /// <summary>
@@ -1137,12 +1204,18 @@ public sealed class Room
 
         Vector3 eye = p.Position + new Vector3(0f, Collision.EyeHeight, 0f);
 
+        // The client draws other players a render delay plus one network
+        // trip behind this tick, so the body under the crosshair is the body
+        // from that moment, not the live one. Rewinding the targets to it is
+        // what makes a shot at a running enemy connect.
+        float shotTime = now - RewindSeconds(p);
+
         List<(int Id, Vector3 Feet, float Radius, float Height)> candidates = new();
         foreach (Player other in Players.Values)
         {
             if (other.Id == p.Id || !other.Alive) continue;
             if (IsFriendly(p, other)) continue;
-            candidates.Add((other.Id, other.Position, Collision.Radius, Collision.Height));
+            candidates.Add((other.Id, other.History.At(shotTime, other.Position), Collision.Radius, Collision.Height));
         }
 
         // FireBullets > 1 are the shotguns: every pellet is its own ray, its
@@ -1171,7 +1244,10 @@ public sealed class Room
 
             if (playerHit && Players.TryGetValue(hitId, out Player? target))
             {
-                int zone = ZoneOf(hitPoint, target.Position);
+                // Zone comes from the rewound feet: the body that was hit is
+                // the one on the shooter's screen, not where it is now.
+                Vector3 targetFeet = target.History.At(shotTime, target.Position);
+                int zone = ZoneOf(hitPoint, targetFeet);
                 int damage = ZoneDamage(weapon, zone);
                 Damage(target, p, damage, zone == ZoneFace, hitPoint, now);
                 anyHit = true;
@@ -1199,6 +1275,23 @@ public sealed class Room
         w.Put((ushort)Math.Clamp(p.WeaponId, 0, 65535));
         w.Put((ushort)Math.Clamp(p.WeaponSkinId, 0, 65535));
         Broadcast(w.CopyData(), DeliveryMethod.ReliableOrdered);
+    }
+
+    /// <summary>
+    /// How far back a shot is resolved for this player: the client's render
+    /// delay for remote bodies plus one network trip (the fire button travels
+    /// up, the target's position travelled down). Bots read the live state,
+    /// so they rewind nothing.
+    /// </summary>
+    public float RewindFor(Player p) => RewindSeconds(p);
+
+    private float RewindSeconds(Player p)
+    {
+        if (p.RewindOverrideSeconds >= 0f) return Math.Clamp(p.RewindOverrideSeconds, 0f, MaxRewind);
+        if (p.IsBot || p.Peer == null) return 0f;
+        int ping = p.Peer.Ping;
+        float trip = ping > 0 ? ping / 1000f : 0f;
+        return Math.Clamp(trip + ClientRenderDelay, 0f, MaxRewind);
     }
 
     private bool IsFriendly(Player a, Player b)
@@ -1355,6 +1448,7 @@ public sealed class Room
     private void FinishReload(Player p, int slot)
     {
         p.ReloadEnd[slot] = 0f;
+        p.ReloadDoneTick = TickCount;
         WeaponInfo weapon = WeaponFor(p, slot);
         if (!weapon.UsesAmmo) return;
         int need = weapon.Mag - p.Mag[slot];

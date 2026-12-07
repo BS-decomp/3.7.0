@@ -201,7 +201,7 @@ internal static class MovementTests
 
     // --------------------------------------------------------------- geometry
 
-    private sealed class Builder
+    internal sealed class Builder
     {
         public static MapData Flat()
         {
@@ -251,6 +251,17 @@ internal static class MovementTests
                 Min = new Vector3(-40f, -5f, -40f),
                 Max = new Vector3(40f, 40f, 40f),
             };
+            // Two spawns on the floor so a room can place bodies without a
+            // real map: blue at -2, red at +2 on the Z axis.
+            map.Spawns = new[]
+            {
+                new SpawnPoint { Position = new Vector3(-2f, 0.1f, 0f), Euler = new Vector3(0f, 90f, 0f), Team = 1 },
+                new SpawnPoint { Position = new Vector3(2f, 0.1f, 0f), Euler = new Vector3(0f, 270f, 0f), Team = 2 },
+            };
+            map.BlueIndex = 0;
+            map.RedIndex = 1;
+            map.RandomIndices = new[] { 0, 1 };
+            map.ValidSpawns = new[] { 0, 1 };
             map.Solid = tris.ToArray();
             map.NavSolid = map.Solid;
             map.Bvh = new Bvh(map.Solid, Array.Empty<Shape>());

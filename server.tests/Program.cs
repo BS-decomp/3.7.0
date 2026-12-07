@@ -108,6 +108,8 @@ internal static class Program
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
         MoveTests.Register();
         MovementTests.Register();
+        LagCompTests.Register();
+        SpreadTests.Register();
         WeaponUpgradeTests.Register();
         Tests.Add(("geometry: Unity collision dumps match their manifest and load through MapStore", GeometryDumpsLoad));
         Tests.Add(("geometry: server BVH replays every Unity ray (hit/miss exact, distance 1 mm)", GeometryRayParity));
@@ -583,7 +585,9 @@ internal static class Program
     /// </summary>
     private static void ShotgunPelletsDamage()
     {
-        using Arena a = new();
+        // Flat floor, fixed spawns: this test is about pellets, not about the
+        // random corner of a real map the spawner happened to pick.
+        using Arena a = new(GameMode.Tdm, MovementTests.Builder.Flat());
         Player p = a.P;
         Player dummy = a.AddDummy(2);
         Check.True(p.Team != dummy.Team, "shooting range target is an enemy");
@@ -594,11 +598,15 @@ internal static class Program
         a.Room.SelectWeapon(p, 2, 25, 0, a.Now);
         a.Room.Respawn(p, a.Now);
         // Tight cone: the crosshair at its 5 floor, so nothing misses at 1.5 m.
-        Room.DecayAccuracy(p, 10f);
-        Check.Near(Room.AccuracyFloor, p.Accuracy, 1e-3f, "crosshair is at the floor for a tight cone");
+        Room.DecayAccuracy(p, 10f, spas);
+        Check.Near(Room.RestAccuracy(spas), p.Accuracy, 1e-3f,
+            "crosshair rests at the SPAS cone the client draws (45 * 1.5)");
 
         p.Yaw = 0f;
         p.Pitch = 25f; // aim down at the torso, not the head
+        // This test is about pellet splitting, not latency: resolve the shot
+        // against the live body instead of a rewound one.
+        p.RewindOverrideSeconds = 0f;
         dummy.Position = p.Position + new Vector3(0f, 0f, 1.5f);
         dummy.SpawnProtect = 0f;
         dummy.MaxHealth = 1000; // survive the blast so every pellet is counted
@@ -612,11 +620,13 @@ internal static class Program
         Check.Eq(startMag - 1, p.Mag[2], "one trigger pull spends one shell, not one per pellet");
         int damage = 1000 - dummy.Health;
         int perPellet = spas.DamageBody;
+        // debug removed
+        if (false) Console.WriteLine($"[dbg] p=({p.Position.X:F2},{p.Position.Y:F2},{p.Position.Z:F2}) d=({dummy.Position.X:F2},{dummy.Position.Y:F2},{dummy.Position.Z:F2}) acc={p.Accuracy} alive={dummy.Alive} prot={dummy.SpawnProtect} now={a.Now} rewind={p.RewindOverrideSeconds}");
         Check.Eq(6 * perPellet, damage,
             $"6 pellets hit the body for {perPellet} each (got {damage})");
         // The crosshair was decayed to the floor above, so the base is 5 and
         // every pellet adds FireAccuracy * 1.5 on top of it.
-        Check.Near(Room.AccuracyFloor + 6 * spas.FireAccuracy * Room.AccuracyScale,
+        Check.Near(MathF.Min(Room.MaxAccuracy, Room.RestAccuracy(spas) + 6 * spas.FireAccuracy * Room.AccuracyScale),
             p.Accuracy, 1e-3f,
             "the crosshair grew once per pellet, exactly like UICrosshair.Fire in the client loop");
     }
@@ -1789,11 +1799,16 @@ internal sealed class Arena : IDisposable
     public float Now = 100f;
     public LoopbackPeer Net => _net;
 
-    public Arena(GameMode mode = GameMode.Tdm)
+    public Arena(GameMode mode = GameMode.Tdm) : this(mode, Program.TestMap)
+    {
+    }
+
+    /// <summary>Arena on a purpose-built map (flat floor, two spawns).</summary>
+    public Arena(GameMode mode, MapData map)
     {
         _net = new LoopbackPeer();
-        Room = new Room(1, "test", "", mode, Program.TestMap, 16, 0f, Program.TestDb,
-            new[] { Program.TestMap });
+        Room = new Room(1, "test", "", mode, map, 16, 0f, Program.TestDb,
+            new[] { map });
         P = new Player { Id = 1, Peer = _net.Peer, Name = "tester" };
         // Direct Room harness: no NetServer, no CInput queue. A queue left by
         // an earlier wire test must not turn this session into a v7 one.
