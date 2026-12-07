@@ -355,7 +355,7 @@ public sealed class NetPlayers : MonoBehaviour
 		}
 		try
 		{
-			if (hasAck && ack != 0 && ack < _lastAckSeq)
+			if (hasAck && ack != 0 && ack <= _lastAckSeq)
 			{
 				return;
 			}
@@ -388,6 +388,19 @@ public sealed class NetPlayers : MonoBehaviour
 				pitchError = pitch - (hasAngleRef ? angleRef.Pitch : _local.FPCamera != null ? _local.FPCamera.Pitch : pitch);
 			}
 
+			// Anything below the physics contact tolerance is noise: the
+			// capsule rests one skin width above the floor, so a few
+			// millimetres of vertical error is always there. Chasing it is
+			// exactly the constant jitter this code used to produce.
+			if (error.magnitude < 0.03f)
+			{
+				error = Vector3.zero;
+			}
+			if (_local.FPController != null && (bool)_local.FPController.Grounded && Mathf.Abs(error.y) < 0.15f)
+			{
+				error.y = 0f;
+			}
+
 			bool teleport = error.magnitude > HardSnapDistance;
 			if (!teleport && _lastCorrectionPos.x != float.MaxValue && (pos - _lastCorrectionPos).magnitude > 3f)
 			{
@@ -412,10 +425,16 @@ public sealed class NetPlayers : MonoBehaviour
 			float distance = error.magnitude;
 			float duration = distance <= SmoothDistance ? 0.1f : Mathf.Lerp(0.1f, 0.3f, Mathf.InverseLerp(SmoothDistance, HardSnapDistance, distance));
 
-			_corrOffset = error;
-			_corrYawDelta = yawError;
-			_corrPitchDelta = pitchError;
+			// Accumulate instead of overwriting: a new snapshot arrives every
+			// 100 ms while a correction needs ~120 ms to play out, so
+			// replacing the remainder threw away work and never converged.
+			_corrOffset += error;
 			_corrOffset = Vector3.ClampMagnitude(_corrOffset, HardSnapDistance - 0.01f);
+			// Yaw and pitch are simulated from this client's own input, so
+			// "correcting" them fights the player's hand. Only position is
+			// reconciled here.
+			_corrYawDelta = 0f;
+			_corrPitchDelta = 0f;
 			_corrYawDelta = Mathf.Clamp(_corrYawDelta, -10f, 10f);
 			_corrPitchDelta = Mathf.Clamp(_corrPitchDelta, -10f, 10f);
 			_corrRemaining = duration;
@@ -467,27 +486,24 @@ public sealed class NetPlayers : MonoBehaviour
 			StopCorrection();
 			return;
 		}
-		float k = Mathf.Clamp01(dt / _corrRemaining);
-		Vector3 step = _corrOffset * k;
+		// Move, never teleport: the CharacterController sorts out walls, steps
+		// and slopes itself, and the residual is capped to 3 m/s so even a
+		// large error is a glide instead of a pop.
+		float k = Mathf.Clamp01(dt / 0.12f);
+		float maxStep = 3f * dt;
+		Vector3 step = Vector3.ClampMagnitude(_corrOffset * k, maxStep);
 		if (step.sqrMagnitude > 0.00000001f)
 		{
-			_local.FPController.SetPosition(_local.transform.position + step);
+			CharacterController controller = _local.FPController != null ? _local.FPController.mCharacterController : null;
+			if (controller != null && controller.enabled)
+			{
+				controller.Move(step);
+			}
+			else
+			{
+				_local.FPController.SetPosition(_local.transform.position + step);
+			}
 			_corrOffset -= step;
-		}
-		if (_local.FPCamera != null)
-		{
-			float yawStep = _corrYawDelta * k;
-			if (Mathf.Abs(yawStep) > 0.0001f)
-			{
-				_local.FPCamera.Yaw = _local.FPCamera.Yaw + yawStep;
-				_corrYawDelta -= yawStep;
-			}
-			float pitchStep = _corrPitchDelta * k;
-			if (Mathf.Abs(pitchStep) > 0.0001f)
-			{
-				_local.FPCamera.Pitch = Mathf.Clamp(_local.FPCamera.Pitch + pitchStep, -89f, 89f);
-				_corrPitchDelta -= pitchStep;
-			}
 		}
 		_corrRemaining -= dt;
 		if (_corrRemaining <= 0f || (_corrOffset.sqrMagnitude < 0.000001f && Mathf.Abs(_corrYawDelta) < 0.01f && Mathf.Abs(_corrPitchDelta) < 0.01f))

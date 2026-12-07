@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using LiteNetLib;
 using LiteNetLib.Utils;
 using VlalStrike.Server;
@@ -21,8 +22,14 @@ internal static class Program
 
     private static readonly List<(string Name, Action Body)> Tests = new();
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args.Contains("--dump-weapons"))
+        {
+            WeaponUpgradeTests.Dump();
+            return 0;
+        }
+
         EnableSqliteFromNoExecStorage();
         RepoRoot = FindRepoRoot();
         TempRoot = Path.Combine(Path.GetTempPath(), "vlalstrike-tests-" + Environment.ProcessId);
@@ -65,6 +72,9 @@ internal static class Program
         return failed == 0 ? 0 : 1;
     }
 
+    /// <summary>Регистрация теста из другого файла (MoveSimTests).</summary>
+    internal static void AddTest((string Name, Action Body) test) => Tests.Add(test);
+
     private static void Register()
     {
         Tests.Add(("ammo: spawn loadout matches the weapon table", AmmoSpawnLoadout));
@@ -96,6 +106,13 @@ internal static class Program
         Tests.Add(("sim: frames queued before respawn are not replayed", SimRespawnDropsQueuedFrames));
         Tests.Add(("sim: a dead body never moves, even with queued input", SimDeadBodyDoesNotMove));
         Tests.Add(("sim: periodic correction carries position, pitch and ack=LastInputSeq", SimCorrectionAck));
+        MoveTests.Register();
+        MovementTests.Register();
+        LagCompTests.Register();
+        SpreadTests.Register();
+        WeaponUpgradeTests.Register();
+        Tests.Add(("geometry: Unity collision dumps match their manifest and load through MapStore", GeometryDumpsLoad));
+        Tests.Add(("geometry: server BVH replays every Unity ray (hit/miss exact, 1 mm on solid hits)", GeometryRayParity));
     }
 
     // ---------------------------------------------------------------- ammo
@@ -568,7 +585,9 @@ internal static class Program
     /// </summary>
     private static void ShotgunPelletsDamage()
     {
-        using Arena a = new();
+        // Flat floor, fixed spawns: this test is about pellets, not about the
+        // random corner of a real map the spawner happened to pick.
+        using Arena a = new(GameMode.Tdm, MovementTests.Builder.Flat());
         Player p = a.P;
         Player dummy = a.AddDummy(2);
         Check.True(p.Team != dummy.Team, "shooting range target is an enemy");
@@ -579,11 +598,15 @@ internal static class Program
         a.Room.SelectWeapon(p, 2, 25, 0, a.Now);
         a.Room.Respawn(p, a.Now);
         // Tight cone: the crosshair at its 5 floor, so nothing misses at 1.5 m.
-        Room.DecayAccuracy(p, 10f);
-        Check.Near(Room.AccuracyFloor, p.Accuracy, 1e-3f, "crosshair is at the floor for a tight cone");
+        Room.DecayAccuracy(p, 10f, spas);
+        Check.Near(Room.RestAccuracy(spas), p.Accuracy, 1e-3f,
+            "crosshair rests at the SPAS cone the client draws (45 * 1.5)");
 
         p.Yaw = 0f;
         p.Pitch = 25f; // aim down at the torso, not the head
+        // This test is about pellet splitting, not latency: resolve the shot
+        // against the live body instead of a rewound one.
+        p.RewindOverrideSeconds = 0f;
         dummy.Position = p.Position + new Vector3(0f, 0f, 1.5f);
         dummy.SpawnProtect = 0f;
         dummy.MaxHealth = 1000; // survive the blast so every pellet is counted
@@ -597,11 +620,13 @@ internal static class Program
         Check.Eq(startMag - 1, p.Mag[2], "one trigger pull spends one shell, not one per pellet");
         int damage = 1000 - dummy.Health;
         int perPellet = spas.DamageBody;
+        // debug removed
+        if (false) Console.WriteLine($"[dbg] p=({p.Position.X:F2},{p.Position.Y:F2},{p.Position.Z:F2}) d=({dummy.Position.X:F2},{dummy.Position.Y:F2},{dummy.Position.Z:F2}) acc={p.Accuracy} alive={dummy.Alive} prot={dummy.SpawnProtect} now={a.Now} rewind={p.RewindOverrideSeconds}");
         Check.Eq(6 * perPellet, damage,
             $"6 pellets hit the body for {perPellet} each (got {damage})");
         // The crosshair was decayed to the floor above, so the base is 5 and
         // every pellet adds FireAccuracy * 1.5 on top of it.
-        Check.Near(Room.AccuracyFloor + 6 * spas.FireAccuracy * Room.AccuracyScale,
+        Check.Near(MathF.Min(Room.MaxAccuracy, Room.RestAccuracy(spas) + 6 * spas.FireAccuracy * Room.AccuracyScale),
             p.Accuracy, 1e-3f,
             "the crosshair grew once per pellet, exactly like UICrosshair.Fire in the client loop");
     }
@@ -1115,7 +1140,9 @@ internal static class Program
             q.BeginTick();
             for (uint i = 1; i <= 6; i++)
                 q.Enqueue(i, 2, 0f, 1f, 0f, 0f, 0);
-            a.Step(0.2f);
+            // Movement runs on the client's 20 ms step at wall-clock pace, so
+            // the test ticks the room at its real 30 Hz and lets time pass.
+            for (int tick = 0; tick < 6; tick++) a.Step(1f / 30f, 1f / 30f);
 
             Check.Eq(6u, p.LastInputSeq, "the server simulated and acked the last frame");
             Check.True(a.Now - p.LastInputTime < 0.3f, "frames refreshed the input clock");
@@ -1145,7 +1172,7 @@ internal static class Program
             Check.Eq(PlayerInputQueue.MaxPerTick, q.Pending, "the queue accepts only 8 frames per tick");
             Check.Eq(22L, q.DroppedOverRate, "the other 22 frames are counted as over-rate");
 
-            a.Step(0.1f);
+            a.Step(0.1f, 0.1f);
             Check.Eq(8u, p.LastInputSeq, "only 8 frames were simulated");
             Check.Eq(0, q.Pending, "the queue is empty after the tick");
             Vector3 flat = new(p.Position.X - start.X, 0f, p.Position.Z - start.Z);
@@ -1153,7 +1180,7 @@ internal static class Program
             Check.True(flat.Length() < 1.2f, $"8 frames moved {flat.Length():F2} m, more than the server speed allows");
 
             // The 22 dropped frames must never come back on a later tick.
-            a.Step(0.1f);
+            a.Step(0.1f, 0.1f);
             Check.Eq(8u, p.LastInputSeq, "dropped frames never reach the simulation");
         }
         finally
@@ -1288,6 +1315,247 @@ internal static class Program
     /// dlopen it. Copy the shipped native library to the temp dir, which is
     /// executable, and point the SQLite P/Invoke at the copy.
     /// </summary>
+    // ------------------------------------------------------------- geometry
+
+    private static void GeometryDumpsLoad()
+    {
+        string root = Path.Combine(RepoRoot, "server", "maps-geom");
+        Check.True(Directory.Exists(root), "server/maps-geom does not exist (run ExportCollision in Unity)");
+        string manifestPath = Path.Combine(root, "collision.manifest.json");
+        Check.True(File.Exists(manifestPath), "collision.manifest.json is missing");
+
+        using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
+        int dumps = 0;
+        long triangles = 0;
+        int boxes = 0;
+        foreach (JsonElement e in manifest.RootElement.GetProperty("maps").EnumerateArray())
+        {
+            string file = e.GetProperty("file").GetString()!;
+            string path = Path.Combine(root, file);
+            MapGeometry? geometry = MapGeometry.TryLoad(path);
+            Check.True(geometry != null, "geometry dump missing: " + file);
+            Check.Eq(e.GetProperty("triangles").GetInt32(), geometry!.Triangles.Length, file + " triangles");
+            Check.Eq(e.GetProperty("boxes").GetInt32(), geometry.Boxes, file + " boxes");
+            Check.Eq(e.GetProperty("meshes").GetInt32(), geometry.Meshes, file + " meshes");
+            string expectedHash = e.GetProperty("sha256").GetString() ?? "";
+            if (expectedHash.Length > 0)
+            {
+                using FileStream stream = File.OpenRead(path);
+                string actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).ToLowerInvariant();
+                Check.Eq(expectedHash, actual, file + " sha256");
+            }
+            dumps++;
+            triangles += geometry.Triangles.Length;
+            boxes += geometry.Boxes;
+        }
+        Check.True(dumps >= 2, "expected exported dumps, got " + dumps);
+        Console.WriteLine("     dumps=" + dumps + " triangles=" + triangles + " boxes=" + boxes);
+
+        // The production loader must switch every exported map to the dump.
+        Dictionary<string, MapData> loaded = MapStore.LoadAll(Path.Combine(RepoRoot, "server", "maps"));
+        List<MapData> unique = loaded.Values.Distinct().ToList();
+        int fromUnity = unique.Count(m => m.GeometrySource.StartsWith("unity:", StringComparison.Ordinal));
+        int legacy = unique.Count(m => m.GeometrySource == "legacy");
+        Console.WriteLine("     maps from Unity dump=" + fromUnity + " legacy=" + legacy);
+        Check.True(fromUnity > 0, "no map used the Unity dump");
+        foreach (MapData map in unique)
+            Check.True(map.Bvh != null, map.Key + " has no BVH");
+    }
+
+    private const float GrazingCosine = 0.05f;
+
+    private static void GeometryRayParity()
+    {
+        string root = Path.Combine(RepoRoot, "server", "maps-geom");
+        string manifestPath = Path.Combine(root, "collision.manifest.json");
+        Check.True(File.Exists(manifestPath), "collision.manifest.json is missing");
+
+        using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
+        int maps = 0;
+        int totalRays = 0;
+        int hits = 0;
+        int hitMismatch = 0;
+        int solidHits = 0;
+        int solidOver = 0;
+        int grazingHits = 0;
+        int grazingOver = 0;
+        float solidMax = 0f;
+        float grazingMax = 0f;
+        int triggerMeshShapes = 0;
+        int triggerMeshTris = 0;
+        int convexShapes = 0;
+        List<string> problems = new();
+
+        foreach (JsonElement e in manifest.RootElement.GetProperty("maps").EnumerateArray())
+        {
+            if (!e.TryGetProperty("rays", out JsonElement raysRel)) continue;
+            string geometryPath = Path.Combine(root, e.GetProperty("file").GetString()!);
+            string rayPath = Path.Combine(root, raysRel.GetString()!);
+            if (!File.Exists(rayPath)) continue;
+
+            MapGeometry geometry = MapGeometry.TryLoad(geometryPath)!;
+            MapData map = new();
+            map.ApplyGeometry(geometry);
+            foreach (Shape shape in geometry.Shapes)
+            {
+                if (shape.Type != ShapeType.Mesh) continue;
+                if (shape.IsTrigger) { triggerMeshShapes++; triggerMeshTris += shape.TriCount; }
+                if (shape.Convex) convexShapes++;
+            }
+
+            string label = e.GetProperty("category").GetString() + "/" + e.GetProperty("name").GetString() +
+                           " [" + e.GetProperty("variant").GetString() + "]";
+            using JsonDocument rays = JsonDocument.Parse(File.ReadAllText(rayPath));
+            float maxDistance = rays.RootElement.GetProperty("maxDistance").GetSingle();
+            int mapRays = 0;
+            int mapHits = 0;
+            int mapHitMismatch = 0;
+            int mapOver = 0;
+
+            foreach (JsonElement ray in rays.RootElement.GetProperty("rays").EnumerateArray())
+            {
+                Vector3 origin = ReadVec(ray.GetProperty("o"));
+                Vector3 direction = ReadVec(ray.GetProperty("d"));
+                bool expected = ray.GetProperty("hit").GetBoolean();
+                bool got = map.Bvh.Raycast(origin, direction, maxDistance, out float distance, out Vector3 hitNormal);
+                mapRays++;
+                totalRays++;
+
+                if (expected != got)
+                {
+                    hitMismatch++;
+                    mapHitMismatch++;
+                    if (problems.Count < 8)
+                    {
+                        string unityHit = expected
+                            ? "hit " + ray.GetProperty("c").GetString() + " '" + ray.GetProperty("n").GetString() +
+                              "' d=" + ray.GetProperty("t").GetSingle().ToString("F4")
+                            : "miss";
+                        problems.Add(label + ": Unity " + unityHit + ", server " +
+                                     (got ? "hit " + Describe(map, origin, direction, maxDistance) : "miss") +
+                                     " o=" + origin + " d=" + direction);
+                    }
+                    continue;
+                }
+                if (!expected) continue;
+
+                hits++;
+                mapHits++;
+                float expectedDistance = ray.GetProperty("t").GetSingle();
+                float delta = MathF.Abs(distance - expectedDistance);
+                float cosine = MathF.Abs(Vector3.Dot(direction, hitNormal));
+                if (cosine >= GrazingCosine)
+                {
+                    solidHits++;
+                    if (delta > solidMax) solidMax = delta;
+                    if (delta <= 1e-3f) continue;
+                    solidOver++;
+                    mapOver++;
+                }
+                else
+                {
+                    grazingHits++;
+                    if (delta > grazingMax) grazingMax = delta;
+                    if (delta <= 1e-3f) continue;
+                    grazingOver++;
+                }
+
+                if (problems.Count < 8)
+                {
+                    Vector3 unityPoint = ReadVec(ray.GetProperty("p"));
+                    problems.Add(label + ": Unity MeshCollider '" + ray.GetProperty("c").GetString() +
+                                 "' d=" + expectedDistance.ToString("F4") + ", server " +
+                                 Describe(map, origin, direction, maxDistance) +
+                                 ", unityPoint " + (PlaneGap(map, unityPoint) * 1e6f).ToString("F1") +
+                                 " um off our surface, |cos|=" + cosine.ToString("E3") +
+                                 " o=" + origin + " d=" + direction);
+                }
+            }
+
+            maps++;
+            if (mapHitMismatch + mapOver > 0)
+                Console.WriteLine("     " + label + " rays=" + mapRays + " hits=" + mapHits +
+                                  " hitMiss=" + mapHitMismatch + " over1mm=" + mapOver);
+        }
+
+        Console.WriteLine("     ray parity: maps=" + maps + " rays=" + totalRays + " hits=" + hits +
+                          " hitMismatch=" + hitMismatch);
+        Console.WriteLine("       solid rays (|cos| >= " + GrazingCosine.ToString("F2") + "): " + solidHits +
+                          ", over 1 mm: " + solidOver + ", maxDelta=" + solidMax.ToString("E3") + " m");
+        Console.WriteLine("       grazing rays (|cos| < " + GrazingCosine.ToString("F2") + "): " + grazingHits +
+                          ", over 1 mm: " + grazingOver + ", maxDelta=" + grazingMax.ToString("E3") + " m");
+        Console.WriteLine("     dumps: triggerMeshes=" + triggerMeshShapes + " triggerMeshTris=" + triggerMeshTris +
+                          " convexMeshes=" + convexShapes);
+        Check.True(maps > 0 && totalRays > 0, "no ray probes to compare");
+        Check.True(hitMismatch == 0, hitMismatch + " rays disagree on hit/miss: " + string.Join(" | ", problems));
+        Check.True(solidOver == 0, solidOver + " rays differ by more than 1e-3 m, max " + solidMax.ToString("E3") +
+                                   ": " + string.Join(" | ", problems));
+    }
+
+    // Best hit computed straight from the dump, naming the collider that owns it,
+    // so a failing ray says which shape differs and not just a distance.
+    private static string Describe(MapData map, Vector3 origin, Vector3 direction, float maxDistance)
+    {
+        float best = maxDistance;
+        string what = "nothing";
+        for (int i = 0; i < map.Shapes.Length; i++)
+        {
+            Shape shape = map.Shapes[i];
+            if (!Shapes.Raycast(shape, origin, direction, best, out float t, out _)) continue;
+            if (t >= best) continue;
+            best = t;
+            what = shape.Type + " '" + shape.Path + "'";
+        }
+        for (int i = 0; i < map.Solid.Length; i++)
+        {
+            Tri tri = map.Solid[i];
+            bool twoSided = i < map.TwoSided.Length && map.TwoSided[i];
+            if (map.Bvh.CullBackfaces && !twoSided && Vector3.Dot(tri.Normal, direction) >= 0f) continue;
+            Vector3 e1 = tri.B - tri.A;
+            Vector3 e2 = tri.C - tri.A;
+            Vector3 p = Vector3.Cross(direction, e2);
+            float det = Vector3.Dot(e1, p);
+            if (MathF.Abs(det) < 1e-8f) continue;
+            float inv = 1f / det;
+            Vector3 tv = origin - tri.A;
+            float u = Vector3.Dot(tv, p) * inv;
+            if (u < 0f || u > 1f) continue;
+            Vector3 q = Vector3.Cross(tv, e1);
+            float v = Vector3.Dot(direction, q) * inv;
+            if (v < 0f || u + v > 1f) continue;
+            float t = Vector3.Dot(e2, q) * inv;
+            if (t <= 0f || t >= best) continue;
+            int shape = i < map.TriangleShape.Length ? map.TriangleShape[i] : -1;
+            bool convex = map.Geometry != null && shape >= 0 && shape < map.Geometry.Shapes.Length &&
+                          map.Geometry.Shapes[shape].Convex;
+            string path = map.Geometry != null && shape >= 0 && shape < map.Geometry.Shapes.Length
+                ? map.Geometry.Shapes[shape].Path
+                : "?";
+            best = t;
+            what = "mesh '" + path + "'" + (convex ? " CONVEX" : "");
+        }
+        return what + " d=" + best.ToString("F4");
+    }
+
+    // How far Unity's own hit point sits from the nearest triangle plane in the
+    // dump. A few dozen micrometres there means the surface itself differs
+    // (PhysX cooking), not our arithmetic.
+    private static float PlaneGap(MapData map, Vector3 point)
+    {
+        float best = float.MaxValue;
+        foreach (Tri tri in map.Solid)
+        {
+            float gap = MathF.Abs(Vector3.Dot(point - tri.A, tri.Normal));
+            if (gap < best) best = gap;
+        }
+        return best;
+    }
+
+    private static Vector3 ReadVec(JsonElement array)
+    {
+        return new Vector3(array[0].GetSingle(), array[1].GetSingle(), array[2].GetSingle());
+    }
+
     private static void EnableSqliteFromNoExecStorage()
     {
         string runtimes = Path.Combine(AppContext.BaseDirectory, "runtimes");
@@ -1455,11 +1723,16 @@ internal sealed class Arena : IDisposable
     public float Now = 100f;
     public LoopbackPeer Net => _net;
 
-    public Arena(GameMode mode = GameMode.Tdm)
+    public Arena(GameMode mode = GameMode.Tdm) : this(mode, Program.TestMap)
+    {
+    }
+
+    /// <summary>Arena on a purpose-built map (flat floor, two spawns).</summary>
+    public Arena(GameMode mode, MapData map)
     {
         _net = new LoopbackPeer();
-        Room = new Room(1, "test", "", mode, Program.TestMap, 16, 0f, Program.TestDb,
-            new[] { Program.TestMap });
+        Room = new Room(1, "test", "", mode, map, 16, 0f, Program.TestDb,
+            new[] { map });
         P = new Player { Id = 1, Peer = _net.Peer, Name = "tester" };
         // Direct Room harness: no NetServer, no CInput queue. A queue left by
         // an earlier wire test must not turn this session into a v7 one.

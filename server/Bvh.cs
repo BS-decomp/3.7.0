@@ -16,12 +16,38 @@ public sealed class Bvh
 
     private readonly Tri[] _tris;
     private readonly int[] _order;
+    private readonly Shape[] _shapes;
+    private readonly bool[] _twoSided;
     private Node[] _nodes = new Node[64];
     private int _nodeCount;
 
-    public Bvh(Tri[] tris)
+    /// <summary>
+    /// PhysX ignores the back side of mesh colliders by default
+    /// (Physics.queriesHitBackfaces == false). The exporter records the setting,
+    /// and rays must honour it to match the client. Contact resolution stays
+    /// two-sided on purpose: a player must never fall through a floor because a
+    /// triangle was modelled upside down.
+    /// </summary>
+    public bool CullBackfaces;
+
+    public Bvh(Tri[] tris) : this(tris, Array.Empty<Shape>(), Array.Empty<bool>())
+    {
+    }
+
+    public Bvh(Tri[] tris, Shape[] shapes) : this(tris, shapes, Array.Empty<bool>())
+    {
+    }
+
+    /// <param name="twoSided">
+    /// Per triangle: true means the surface is a solid volume whose outer side
+    /// can face either way (cooked convex hulls), so the back-face cull is
+    /// skipped for it. Empty means no triangle is two-sided.
+    /// </param>
+    public Bvh(Tri[] tris, Shape[] shapes, bool[] twoSided)
     {
         _tris = tris;
+        _shapes = shapes ?? Array.Empty<Shape>();
+        _twoSided = twoSided ?? Array.Empty<bool>();
         _order = new int[tris.Length];
         for (int i = 0; i < _order.Length; i++) _order[i] = i;
 
@@ -106,6 +132,7 @@ public sealed class Bvh
                 for (int i = node.Start; i < node.Start + node.Count; i++)
                 {
                     ref Tri t = ref _tris[_order[i]];
+                    if (CullBackfaces && !TwoSided(_order[i]) && Vector3.Dot(t.Normal, direction) >= 0f) continue;
                     if (!HitTriangle(origin, direction, t, out float td, out Vector3 n)) continue;
                     if (td >= distance) continue;
                     distance = td;
@@ -120,6 +147,19 @@ public sealed class Bvh
                 stack[sp++] = node.Right;
             }
         }
+
+        // Primitive colliders (boxes and, on future maps, spheres/capsules).
+        for (int i = 0; i < _shapes.Length; i++)
+        {
+            ref readonly Shape shape = ref _shapes[i];
+            if (!HitBox(shape.Min, shape.Max, origin, inv, distance)) continue;
+            if (!Shapes.Raycast(shape, origin, direction, distance, out float t, out Vector3 n)) continue;
+            if (t >= distance) continue;
+            distance = t;
+            normal = n;
+            hit = true;
+        }
+
         return hit;
     }
 
@@ -178,27 +218,50 @@ public sealed class Bvh
                amin.Z <= bmax.Z && amax.Z >= bmin.Z;
     }
 
+    private bool TwoSided(int index) => (uint)index < (uint)_twoSided.Length && _twoSided[index];
+
     private static bool HitTriangle(Vector3 origin, Vector3 dir, in Tri t, out float distance, out Vector3 normal)
     {
+        // Double precision on purpose: map triangles span hundreds of metres and
+        // near-tangential probes are common. In float32 the cancellation in
+        // (origin - A) moved grazing hits by metres, which then looked like a
+        // geometry difference. PhysX rounds at the last bit; we must not add our
+        // own error on top of it.
         distance = 0;
         normal = t.Normal;
-        Vector3 e1 = t.B - t.A;
-        Vector3 e2 = t.C - t.A;
-        Vector3 p = Vector3.Cross(dir, e2);
-        float det = Vector3.Dot(e1, p);
-        if (MathF.Abs(det) < 1e-8f) return false;
 
-        float inv = 1f / det;
-        Vector3 s = origin - t.A;
-        float u = Vector3.Dot(s, p) * inv;
-        if (u < 0f || u > 1f) return false;
+        double ax = t.A.X, ay = t.A.Y, az = t.A.Z;
+        double e1x = (double)t.B.X - ax;
+        double e1y = (double)t.B.Y - ay;
+        double e1z = (double)t.B.Z - az;
+        double e2x = (double)t.C.X - ax;
+        double e2y = (double)t.C.Y - ay;
+        double e2z = (double)t.C.Z - az;
+        double dx = dir.X, dy = dir.Y, dz = dir.Z;
 
-        Vector3 q = Vector3.Cross(s, e1);
-        float v = Vector3.Dot(dir, q) * inv;
-        if (v < 0f || u + v > 1f) return false;
+        double px = dy * e2z - dz * e2y;
+        double py = dz * e2x - dx * e2z;
+        double pz = dx * e2y - dy * e2x;
+        double det = e1x * px + e1y * py + e1z * pz;
+        if (Math.Abs(det) < 1e-12) return false;
+        double inv = 1.0 / det;
 
-        distance = Vector3.Dot(e2, q) * inv;
-        if (distance < 0f) return false;
+        double sx = (double)origin.X - ax;
+        double sy = (double)origin.Y - ay;
+        double sz = (double)origin.Z - az;
+        double u = (sx * px + sy * py + sz * pz) * inv;
+        if (u < 0.0 || u > 1.0) return false;
+
+        double qx = sy * e1z - sz * e1y;
+        double qy = sz * e1x - sx * e1z;
+        double qz = sx * e1y - sy * e1x;
+        double v = (dx * qx + dy * qy + dz * qz) * inv;
+        if (v < 0.0 || u + v > 1.0) return false;
+
+        double tt = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        if (tt < 0.0) return false;
+
+        distance = (float)tt;
         if (Vector3.Dot(normal, dir) > 0f) normal = -normal;
         return true;
     }

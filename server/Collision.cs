@@ -55,6 +55,32 @@ public static class Collision
                     if (vn < 0f) velocity -= normal * vn;
                 }
             }
+
+            // Primitive colliders are analytic in PhysX, so they are resolved
+            // analytically here too instead of as tessellated triangles.
+            for (int i = 0; i < map.Shapes.Length; i++)
+            {
+                ref readonly Shape shape = ref map.Shapes[i];
+                if (shape.Max.X < min.X || shape.Min.X > max.X) continue;
+                if (shape.Max.Y < min.Y || shape.Min.Y > max.Y) continue;
+                if (shape.Max.Z < min.Z || shape.Min.Z > max.Z) continue;
+                for (int s = 0; s < 3; s++)
+                {
+                    Vector3 center = position + new Vector3(0, radius + (height - radius * 2f) * (s / 2f), 0);
+                    if (!Shapes.Closest(shape, center, out Vector3 closest, out Vector3 fallback)) continue;
+                    Vector3 delta = center - closest;
+                    float dist2 = delta.LengthSquared();
+                    if (!float.IsFinite(dist2)) continue;
+                    if (dist2 >= radius * radius) continue;
+
+                    float dist = MathF.Sqrt(dist2);
+                    Vector3 normal = dist > 1e-5f ? delta / dist : fallback;
+                    position += normal * (radius - dist);
+
+                    float vn = Vector3.Dot(velocity, normal);
+                    if (vn < 0f) velocity -= normal * vn;
+                }
+            }
         }
     }
 
@@ -84,6 +110,15 @@ public static class Collision
                 ref Tri tri = ref map.Solid[cache[i]];
                 Vector3 closest = ClosestPointOnTriangle(center, tri);
                 if ((center - closest).LengthSquared() < radius * radius) return false;
+            }
+            for (int i = 0; i < map.Shapes.Length; i++)
+            {
+                ref readonly Shape shape = ref map.Shapes[i];
+                if (shape.Max.X < min.X || shape.Min.X > max.X) continue;
+                if (shape.Max.Y < min.Y || shape.Min.Y > max.Y) continue;
+                if (shape.Max.Z < min.Z || shape.Min.Z > max.Z) continue;
+                if (!Shapes.Closest(shape, center, out Vector3 shapeClosest, out _)) continue;
+                if ((center - shapeClosest).LengthSquared() < radius * radius) return false;
             }
         }
         return true;

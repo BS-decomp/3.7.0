@@ -17,7 +17,13 @@ Usage:
     python3 tools/decode_weapons.py                 # JSON to stdout
     python3 tools/decode_weapons.py --json out.json
     python3 tools/decode_weapons.py --write-cs      # server/Weapons.g.cs
-    python3 tools/decode_weapons.py --check         # only verify the AK row
+    python3 tools/decode_weapons.py --check         # only verify the AK row + shop tiers
+
+Shop upgrades: every weapon also has a WeaponsShop[] entry whose "Upgrades" list
+holds the three tiers the client can buy (WeaponManager.GetWeaponType copies the
+whole tier over the base weapon). Tiers are absolute values, not deltas, and the
+client stops at level 3. Seven weapons have "Upgrades: []" and keep their base
+stats at every level; that is emitted explicitly, never filled with guesses.
 
 No third-party packages: this must run on the phone.
 """
@@ -57,6 +63,22 @@ FIELD_BLOCK_RE = re.compile(r"^    ([A-Za-z0-9_]+):\s*$")
 FIELD_SCALAR_RE = re.compile(r"^    ([A-Za-z0-9_]+):\s*(.+?)\s*$")
 ITEM_RE = re.compile(r"^  - ([A-Za-z0-9_]+):")
 TOP_KEY_RE = re.compile(r"^  [A-Za-z][A-Za-z0-9_]*:")
+
+# WeaponsShop entries are a separate top-level list, parallel to Weapons:
+# the client indexes it as WeaponsShop[WeaponID - 1] (WeaponManager.GetWeaponType).
+SHOP_ITEM_RE = re.compile(r"^    - ([A-Za-z0-9_]+):(.*)$")
+SHOP_FIELD_RE = re.compile(r"^    ([A-Za-z0-9_]+):(.*)$")
+UPG_FIELD_RE = re.compile(r"^      ([A-Za-z0-9_]+):(.*)$")
+BLOCK_PROP_RE = re.compile(r"^        ([A-Za-z0-9_]+):\s*(.*)$")
+
+# WeaponShopData.WeaponUpgrade: the exact fields the client copies over the base
+# weapon in WeaponManager.GetWeaponType (lines 168-182). UpgradePrice/Money are
+# shop pricing, not weapon behaviour, so they stay out of the server table.
+#   Ammo -> magazine, MaxAmmo -> spare pool, FireRate -> seconds between shots.
+UPGRADE_INT_FIELDS = (
+    "FaceDamage", "BodyDamage", "HandDamage", "LegDamage", "Ammo", "MaxAmmo",
+)
+UPGRADE_FLOAT_FIELDS = ("FireRate", "Accuracy", "FireAccuracy", "Mass")
 
 
 def decrypt_int(hidden: int, key: int) -> int:
@@ -252,6 +274,143 @@ def normalize(raw: dict) -> dict:
     }
 
 
+def list_bounds(lines: list[str], key: str, path: str) -> tuple[int, int]:
+    """Return the [start, end) line range of a top-level list named ``key``."""
+    start = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == f"  {key}:":
+            start = i + 1
+            break
+    if start is None:
+        raise SystemExit(f"no '  {key}:' list in {path}")
+    for i in range(start, len(lines)):
+        if TOP_KEY_RE.match(lines[i]) and not ITEM_RE.match(lines[i]):
+            return start, i
+    return start, len(lines)
+
+
+def parse_shop(path: str) -> list[list[dict]]:
+    """Decode the per-weapon upgrade tiers out of WeaponsShop[].Upgrades.
+
+    The client only ever reads Upgrades[level - 1] for level 1..3
+    (WeaponManager.GetWeaponType + the "3 is max" check in mStoreWeapons),
+    so the asset is expected to hold exactly 0 or 3 tiers per weapon. Empty
+    tiers are serialized as ``Upgrades: []`` (7 weapons, all cosmetics).
+    """
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    start, end = list_bounds(lines, "WeaponsShop", path)
+
+    entries = [i for i in range(start, end) if ITEM_RE.match(lines[i])]
+    shops: list[list[dict]] = []
+    for n, entry_start in enumerate(entries):
+        entry_end = entries[n + 1] if n + 1 < len(entries) else end
+        shops.append(parse_upgrades(lines, entry_start, entry_end))
+
+    if len(entries) != len(shops):
+        raise SystemExit(f"{path}: parsed {len(shops)} shop entries, found {len(entries)}")
+    return shops
+
+
+def parse_upgrades(lines: list[str], start: int, end: int) -> list[dict]:
+    """Raw upgrade items of one shop entry: ``[{field: scalar | {key, hidden}}]``."""
+    in_upgrades = False
+    items: list[dict] = []
+    cur: dict | None = None
+    last: str | None = None
+    for i in range(start, end):
+        line = lines[i]
+        if not in_upgrades:
+            m = SHOP_FIELD_RE.match(line)
+            if m and m.group(1) == "Upgrades":
+                if m.group(2).strip() == "[]":
+                    return []
+                in_upgrades = True
+            continue
+
+        m = SHOP_ITEM_RE.match(line)
+        if m:
+            if cur is not None:
+                items.append(cur)
+            name, rest = m.group(1), m.group(2).strip()
+            cur = {}
+            last = None
+            if rest == "":
+                cur[name] = {}
+                last = name
+            else:
+                cur[name] = rest
+            continue
+
+        # Any non-item field at 4 spaces (Skins:) closes the upgrade list.
+        if SHOP_FIELD_RE.match(line):
+            break
+
+        f6 = UPG_FIELD_RE.match(line)
+        if f6 and cur is not None:
+            name, rest = f6.group(1), f6.group(2).strip()
+            if rest == "":
+                cur[name] = {}
+                last = name
+            else:
+                cur[name] = rest
+                last = None
+            continue
+
+        b = BLOCK_PROP_RE.match(line)
+        if b and cur is not None and last is not None:
+            cur[last][b.group(1)] = b.group(2).strip()
+
+    if cur is not None:
+        items.append(cur)
+    return items
+
+
+def decode_upgrade(item: dict, weapon: dict) -> dict:
+    """Turn one raw upgrade item into plain numbers, or stop.
+
+    Nothing is defaulted: an upgrade item missing a field is a decoder error,
+    because guessing the client's C# field default would be an invention.
+    """
+    decoded: dict = {}
+    for name in UPGRADE_INT_FIELDS + UPGRADE_FLOAT_FIELDS:
+        block = item.get(name)
+        if not isinstance(block, dict):
+            raise SystemExit(
+                f"weapon {weapon['id']} ({weapon['name']}): upgrade has no {name} block")
+        key_s = block.get("currentCryptoKey", "0")
+        hidden = block.get("hiddenValue", "")
+        if hidden == "":
+            raise SystemExit(
+                f"weapon {weapon['id']} ({weapon['name']}): upgrade {name} has an empty hiddenValue")
+        key = int(key_s, 10)
+        if name in UPGRADE_INT_FIELDS:
+            decoded[name] = int(hidden, 10) ^ key
+        else:
+            value = decrypt_float(hidden, key)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise SystemExit(
+                    f"weapon {weapon['id']} ({weapon['name']}): upgrade {name} is not finite")
+            decoded[name] = round(value, 6)
+    return decoded
+
+
+def normalize_upgrade(raw: dict, weapon: dict) -> dict:
+    """Client WeaponUpgrade -> the fields the server cares about."""
+    return {
+        "mag": raw["Ammo"],
+        "reserve": raw["MaxAmmo"],
+        "interval": raw["FireRate"],
+        "accuracy": raw["Accuracy"],
+        "fireAccuracy": raw["FireAccuracy"],
+        "mass": raw["Mass"],
+        "face": raw["FaceDamage"],
+        "body": raw["BodyDamage"],
+        "hand": raw["HandDamage"],
+        "leg": raw["LegDamage"],
+    }
+
+
 # Known-good AK-47 row from the earlier research, used as a hard guard: if the
 # decoder drifts, every generated number would be wrong, so stop instead.
 #
@@ -297,6 +456,50 @@ def check(weapons: list[dict]) -> bool:
     return ok
 
 
+def check_upgrades(weapons: list[dict]) -> bool:
+    """Hard guards for the shop tiers: shape, slice order and AK-47 L1..L3.
+
+    All numbers below were read off GameSettings.asset (WeaponsShop[0].Upgrades,
+    weapon id 1) and independently confirmed by the owner's in-game research
+    (AK L3: 40-round magazine, 0.097 s, accuracy 2.2).
+    """
+    ok = True
+    for idx, w in enumerate(weapons):
+        if w["id"] != idx + 1:
+            ok = False
+            print(f"CHECK FAILED: shop entry {idx} maps to id {w['id']}, expected {idx + 1}",
+                  file=sys.stderr)
+        if len(w["upgrades"]) not in (0, 3):
+            ok = False
+            print(f"CHECK FAILED: {w['name']} has {len(w['upgrades'])} upgrade tiers, "
+                  f"client only uses 1..3", file=sys.stderr)
+
+    with_tiers = sum(1 for w in weapons if w["upgrades"])
+    without = len(weapons) - with_tiers
+    if (with_tiers, without) != (31, 7):
+        ok = False
+        print(f"CHECK FAILED: {with_tiers} weapons with tiers, {without} without; "
+              f"the shipped asset has 31 and 7", file=sys.stderr)
+
+    ak = weapons[0]["upgrades"] if weapons else []
+    expected_ak = [
+        {"mag": 33, "reserve": 100, "interval": 0.099, "accuracy": 2.4,
+         "fireAccuracy": 12.0, "mass": 0.021, "face": 72, "body": 45, "hand": 30, "leg": 27},
+        {"mag": 37, "reserve": 110, "interval": 0.098, "accuracy": 2.4,
+         "fireAccuracy": 11.0, "mass": 0.021, "face": 73, "body": 45, "hand": 32, "leg": 27},
+        {"mag": 40, "reserve": 120, "interval": 0.097, "accuracy": 2.2,
+         "fireAccuracy": 10.0, "mass": 0.02, "face": 75, "body": 45, "hand": 32, "leg": 29},
+    ]
+    if ak != expected_ak:
+        ok = False
+        print(f"CHECK FAILED: AK-47 tiers decoded as {ak}", file=sys.stderr)
+
+    if ok:
+        print(f"OK: {with_tiers} weapons have 3 shop tiers, {without} have none, "
+              f"AK-47 L3 = 40 rounds / 0.097 s / accuracy 2.2", file=sys.stderr)
+    return ok
+
+
 def cs_float(v: float) -> str:
     text = repr(float(v))
     if text.endswith(".0"):
@@ -316,8 +519,12 @@ def emit_cs(weapons: list[dict]) -> str:
     out.append("// <auto-generated>")
     out.append("// Сгенерировано tools/decode_weapons.py, не править руками.")
     out.append("// Источник: client/Assets/Resources/others/GameSettings.asset (Obscured-типы, XOR).")
+    out.append("//   Weapons[]   -> база (Ammo, FireRate, Accuracy, урон по зонам, Mass, ...)")
+    out.append("//   WeaponsShop[] -> по 3 апгрейда на оружие (WeaponManager.GetWeaponType: уровни 1..3)")
     out.append("// Перегенерировать: python3 tools/decode_weapons.py --write-cs")
     out.append("// </auto-generated>")
+    out.append("")
+    out.append("#nullable enable")
     out.append("")
     out.append("namespace VlalStrike.Server;")
     out.append("")
@@ -326,6 +533,41 @@ def emit_cs(weapons: list[dict]) -> str:
     out.append("    Knife = 1,")
     out.append("    Pistol = 2,")
     out.append("    Rifle = 3")
+    out.append("}")
+    out.append("")
+    out.append("/// <summary>One client shop tier (WeaponShopData.WeaponUpgrade).</summary>")
+    out.append("/// <remarks>")
+    out.append("/// The client does not add deltas: WeaponManager.GetWeaponType replaces each of")
+    out.append("/// these values on the base weapon, so a tier is a complete stat line. Values")
+    out.append("/// that a tier does not carry (ReloadTime, Distance, FireBullets, scope) stay")
+    out.append("/// from the base row. Prices (UpgradePrice/Money) are shop data, not combat.")
+    out.append("/// </remarks>")
+    out.append("public readonly struct WeaponUpgrade")
+    out.append("{")
+    out.append("    /// <summary>Magazine size after the upgrade (client Ammo).</summary>")
+    out.append("    public readonly int Mag;")
+    out.append("    /// <summary>Spare rounds carried besides the magazine (client MaxAmmo; -1 = none).</summary>")
+    out.append("    public readonly int Reserve;")
+    out.append("    /// <summary>Seconds between shots (client FireRate).</summary>")
+    out.append("    public readonly float Interval;")
+    out.append("    /// <summary>Client Accuracy: smaller is tighter.</summary>")
+    out.append("    public readonly float Accuracy;")
+    out.append("    /// <summary>Client FireAccuracy: crosshair growth per shot, smaller is tighter.</summary>")
+    out.append("    public readonly float FireAccuracy;")
+    out.append("    /// <summary>Client Mass: movement speed modifier.</summary>")
+    out.append("    public readonly float Mass;")
+    out.append("    public readonly int DamageFace;")
+    out.append("    public readonly int DamageBody;")
+    out.append("    public readonly int DamageHand;")
+    out.append("    public readonly int DamageLeg;")
+    out.append("")
+    out.append("    public WeaponUpgrade(int mag, int reserve, float interval, float accuracy,")
+    out.append("        float fireAccuracy, float mass, int face, int body, int hand, int leg)")
+    out.append("    {")
+    out.append("        Mag = mag; Reserve = reserve; Interval = interval;")
+    out.append("        Accuracy = accuracy; FireAccuracy = fireAccuracy; Mass = mass;")
+    out.append("        DamageFace = face; DamageBody = body; DamageHand = hand; DamageLeg = leg;")
+    out.append("    }")
     out.append("}")
     out.append("")
     out.append("/// <summary>One row of the client weapon table, decoded 1:1.</summary>")
@@ -360,14 +602,25 @@ def emit_cs(weapons: list[dict]) -> str:
     out.append("    public readonly float ScopeSensitivity;")
     out.append("    public readonly float ScopeRecoil;")
     out.append("    public readonly float ScopeAccuracy;")
+    out.append("    /// <summary>Client shop tiers: level 1..MaxLevel = Upgrades[0..MaxLevel-1].")
+    out.append("    /// Empty for the 7 weapons whose shop entry is serialized as \"Upgrades: []\".")
+    out.append("    /// The client UI stops upgrading at level 3 (mStoreWeapons) and never reads")
+    out.append("    /// past Upgrades[2].</summary>")
+    out.append("    public readonly WeaponUpgrade[] Upgrades;")
     out.append("")
     out.append("    /// <summary>True for firearms; knives never spend ammo (client KnifeWeapon).</summary>")
     out.append("    public bool UsesAmmo => Class != WeaponClass.Knife && Mag > 0;")
     out.append("")
+    out.append("    /// <summary>Highest shop tier in the client data: 0 or 3.</summary>")
+    out.append("    public int MaxLevel => Upgrades?.Length ?? 0;")
+    out.append("")
+    out.append("    public bool HasUpgrades => MaxLevel > 0;")
+    out.append("")
     out.append("    public WeaponInfo(int id, string name, WeaponClass cls, int mag, int reserve,")
     out.append("        float reloadTime, float interval, float distance, int face, int body, int hand, int leg,")
     out.append("        float accuracy, float fireAccuracy, int bullets, float mass,")
-    out.append("        bool scope, int scopeSize, float scopeSensitivity, float scopeRecoil, float scopeAccuracy)")
+    out.append("        bool scope, int scopeSize, float scopeSensitivity, float scopeRecoil, float scopeAccuracy,")
+    out.append("        WeaponUpgrade[]? upgrades = null)")
     out.append("    {")
     out.append("        Id = id; Name = name; Class = cls; Mag = mag; Reserve = reserve;")
     out.append("        ReloadTime = reloadTime; Interval = interval; Distance = distance;")
@@ -375,11 +628,62 @@ def emit_cs(weapons: list[dict]) -> str:
     out.append("        Accuracy = accuracy; FireAccuracy = fireAccuracy; Bullets = bullets; Mass = mass;")
     out.append("        Scope = scope; ScopeSize = scopeSize; ScopeSensitivity = scopeSensitivity;")
     out.append("        ScopeRecoil = scopeRecoil; ScopeAccuracy = scopeAccuracy;")
+    out.append("        Upgrades = upgrades ?? System.Array.Empty<WeaponUpgrade>();")
+    out.append("    }")
+    out.append("")
+    out.append("    /// <summary>Same row with the client shop tiers attached (table builder).</summary>")
+    out.append("    public WeaponInfo WithUpgrades(WeaponUpgrade[] upgrades) =>")
+    out.append("        new(Id, Name, Class, Mag, Reserve, ReloadTime, Interval, Distance,")
+    out.append("            DamageFace, DamageBody, DamageHand, DamageLeg, Accuracy, FireAccuracy,")
+    out.append("            Bullets, Mass, Scope, ScopeSize, ScopeSensitivity, ScopeRecoil, ScopeAccuracy,")
+    out.append("            upgrades);")
+    out.append("")
+    out.append("    /// <summary>One tier applied on top of this row: everything the client copies")
+    out.append("    /// in WeaponManager.GetWeaponType changes, the rest stays.</summary>")
+    out.append("    public WeaponInfo WithUpgrade(WeaponUpgrade u) =>")
+    out.append("        new(Id, Name, Class, u.Mag, u.Reserve, ReloadTime, u.Interval, Distance,")
+    out.append("            u.DamageFace, u.DamageBody, u.DamageHand, u.DamageLeg, u.Accuracy,")
+    out.append("            u.FireAccuracy, Bullets, u.Mass, Scope, ScopeSize, ScopeSensitivity,")
+    out.append("            ScopeRecoil, ScopeAccuracy, Upgrades);")
+    out.append("")
+    out.append("    /// <summary>Row as the client plays it at a shop level: 0 is the base row,")
+    out.append("    /// 1..MaxLevel is that tier. A level above MaxLevel is clamped to the last")
+    out.append("    /// tier, and a weapon without tiers always stays at base.</summary>")
+    out.append("    public WeaponInfo AtLevel(int level)")
+    out.append("    {")
+    out.append("        if (level <= 0 || MaxLevel == 0) return this;")
+    out.append("        int index = level > MaxLevel ? MaxLevel - 1 : level - 1;")
+    out.append("        return WithUpgrade(Upgrades[index]);")
     out.append("    }")
     out.append("}")
     out.append("")
     out.append("public static class Weapons")
     out.append("{")
+    out.append(f"    // Client shop tiers, one array per weapon, in table order (= WeaponID - 1):")
+    out.append(f"    // {sum(1 for w in weapons if w['upgrades'])} weapons x 3 tiers, "
+               f"{sum(1 for w in weapons if not w['upgrades'])} weapons with none.")
+    out.append("    private static readonly WeaponUpgrade[][] Tiers =")
+    out.append("    {")
+    for w in weapons:
+        tiers = w["upgrades"]
+        if not tiers:
+            out.append(f'        System.Array.Empty<WeaponUpgrade>(),   // {w["id"]} {w["name"]}: client "Upgrades: []"')
+            continue
+        out.append(f'        new WeaponUpgrade[]   // {w["id"]} {w["name"]}')
+        out.append("        {")
+        for u in tiers:
+            out.append(
+                "            new({mag}, {reserve}, {iv}, {acc}, {facc}, {mass}, {face}, {body}, {hand}, {leg}),"
+                .format(
+                    mag=u["mag"], reserve=u["reserve"], iv=cs_float(u["interval"]),
+                    acc=cs_float(u["accuracy"]), facc=cs_float(u["fireAccuracy"]),
+                    mass=cs_float(u["mass"]), face=u["face"], body=u["body"],
+                    hand=u["hand"], leg=u["leg"],
+                )
+            )
+        out.append("        },")
+    out.append("    };")
+    out.append("")
     out.append(f"    // {len(weapons)} weapons, ids {min(w['id'] for w in weapons)}..{max(w['id'] for w in weapons)}.")
     out.append("    public static readonly WeaponInfo[] All =")
     out.append("    {")
@@ -402,7 +706,14 @@ def emit_cs(weapons: list[dict]) -> str:
         out.append(line)
     out.append("    };")
     out.append("")
-    out.append("    private static readonly WeaponInfo[] ById = BuildIndex();")
+    out.append("    private static readonly WeaponInfo[] ById;")
+    out.append("")
+    out.append("    static Weapons()")
+    out.append("    {")
+    out.append("        for (int i = 0; i < All.Length; i++)")
+    out.append("            All[i] = All[i].WithUpgrades(Tiers[i]);")
+    out.append("        ById = BuildIndex();")
+    out.append("    }")
     out.append("")
     out.append("    private static WeaponInfo[] BuildIndex()")
     out.append("    {")
@@ -422,6 +733,23 @@ def emit_cs(weapons: list[dict]) -> str:
     out.append("        }")
     out.append("        info = default;")
     out.append("        return false;")
+    out.append("    }")
+    out.append("")
+    out.append("    /// <summary>Row for a weapon id at a shop level (0 = base, 1..3 = tier).</summary>")
+    out.append("    public static bool TryGet(int weaponId, int level, out WeaponInfo info)")
+    out.append("    {")
+    out.append("        if (!TryGet(weaponId, out info)) return false;")
+    out.append("        info = info.AtLevel(level);")
+    out.append("        return true;")
+    out.append("    }")
+    out.append("")
+    out.append("    /// <summary>Same as TryGet(id, level) for callers that already validated the id.</summary>")
+    out.append("    public static WeaponInfo For(int weaponId, int level)")
+    out.append("    {")
+    out.append("        if (!TryGet(weaponId, out WeaponInfo info))")
+    out.append("            throw new System.ArgumentOutOfRangeException(nameof(weaponId), weaponId,")
+    out.append("                \"weapon id is not in the client table\");")
+    out.append("        return info.AtLevel(level);")
     out.append("    }")
     out.append("")
     out.append("    /// <summary>True when the id exists and belongs to the given slot's class.</summary>")
@@ -451,7 +779,17 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     weapons = parse_weapons(args.asset)
-    ok = check(weapons)
+    shops = parse_shop(args.asset)
+    if len(shops) != len(weapons):
+        print(f"refusing to emit: {len(shops)} shop entries for {len(weapons)} weapons",
+              file=sys.stderr)
+        return 1
+    for weapon, raw_tiers in zip(weapons, shops):
+        weapon["upgrades"] = [
+            normalize_upgrade(decode_upgrade(raw, weapon), weapon) for raw in raw_tiers
+        ]
+
+    ok = check_upgrades(weapons) & check(weapons)
 
     if args.check:
         return 0 if ok else 1

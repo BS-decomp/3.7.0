@@ -1,6 +1,7 @@
 using System.Numerics;
 using LiteNetLib;
 using LiteNetLib.Utils;
+using VlalStrike.Shared;
 
 namespace VlalStrike.Server;
 
@@ -34,12 +35,31 @@ public sealed class Player
     public bool Zombie;
     public Vector3 Position;
     public Vector3 Velocity;
+    /// <summary>
+    /// The shared motor state (shared/MoveSim.cs): throttle, fall speed and the
+    /// jump latch live here the way they live in vp_FPController on the client.
+    /// </summary>
+    public MoveState Motor;
+    /// <summary>Leftover time that has not been simulated at the 20 ms client step yet.</summary>
+    public float MoveAcc;
     public float Yaw;
     public float Pitch;
     public bool Grounded;
+    /// <summary>
+    /// Where this body stood on the last few ticks, used to rewind shots to
+    /// what the shooter actually saw (server/PositionHistory.cs).
+    /// </summary>
+    public readonly PositionHistory History = new();
+    /// <summary>
+    /// Forces the lag-compensation window for this body, in seconds. Negative
+    /// means "use the measured ping"; tests and admin tools set it explicitly.
+    /// </summary>
+    public float RewindOverrideSeconds = -1f;
     public bool Alive;
     public int Health;
     public int MaxHealth = 100;
+    /// <summary>Tick on which the magazine finished reloading (trigger is dead that tick).</summary>
+    public uint ReloadDoneTick = uint.MaxValue;
     public int WeaponSlot = 2;
     public int WeaponId;
     public int WeaponSkinId;
@@ -144,6 +164,13 @@ public sealed class Room
     public const float MaxAccuracy = 90f;
     public const float AccuracyFloor = 5f;
     public const float AccuracyDecaySeconds = 1f;
+    /// <summary>
+    /// NetPlayers.RemoteDelay: the client renders remote bodies 100 ms behind
+    /// its own clock. Shots are rewound by this plus the network trip.
+    /// </summary>
+    public const float ClientRenderDelay = 0.1f;
+    /// <summary>Hard cap on lag compensation: nobody gets more than 350 ms.</summary>
+    public const float MaxRewind = 0.35f;
     /// <summary>Client SetAccuracy/Fire multiply the table value by 1.5.</summary>
     public const float AccuracyScale = 1.5f;
 
@@ -171,6 +198,8 @@ public sealed class Room
     public string Password { get; }
     public GameMode Mode { get; }
     public MapData Map { get; private set; }
+    /// <summary>Collision world over the Unity-exported geometry of <see cref="Map"/>.</summary>
+    private ServerCollisionWorld _world;
     public int MaxPlayers { get; }
     public Dictionary<int, Player> Players { get; } = new();
     public RoundState State { get; private set; }
@@ -185,6 +214,9 @@ public sealed class Room
     private float _nextPlayersAt;
     // Per-tick buffer for the v7 input frames (at most 8 per player per tick).
     private readonly InputFrame[] _inputFrames = new InputFrame[PlayerInputQueue.MaxPerTick];
+    // Shots are resolved after every body has moved and been recorded, so the
+    // rewind sees this tick's positions and not half of them.
+    private readonly List<Player> _pendingFire = new(64);
 
     public Room(int id, string name, string password, GameMode mode, MapData map, int maxPlayers,
         float now, Db db, IReadOnlyList<MapData> rotation)
@@ -194,6 +226,7 @@ public sealed class Room
         Password = password;
         Mode = mode;
         Map = map;
+        _world = new ServerCollisionWorld(Map);
         MaxPlayers = Math.Clamp(maxPlayers, 2, 32);
         CreatedAt = now;
         LastActivity = now;
@@ -391,26 +424,34 @@ public sealed class Room
                     // "keep the last controls" (packet jitter), never a reset.
                     p.PosDriven = false;
                     int frames = input.Drain(_inputFrames, PlayerInputQueue.MaxPerTick);
-                    if (frames > 0)
+                    for (int i = 0; i < frames; i++)
                     {
-                        for (int i = 0; i < frames; i++)
-                        {
-                            InputFrame frame = _inputFrames[i];
-                            p.MoveX = frame.MoveX;
-                            p.MoveZ = frame.MoveZ;
-                            p.Yaw = frame.Yaw;
-                            p.Pitch = frame.Pitch;
-                            p.Buttons = frame.Buttons;
-                            p.Crouch = (frame.Buttons & Protocol.BtnCrouch) != 0;
-                            p.LastInputSeq = frame.Seq;
-                            p.LastInputTime = now;
-                            ApplyMovement(p, now, frame.Dt);
-                        }
+                        InputFrame frame = _inputFrames[i];
+                        p.MoveX = frame.MoveX;
+                        p.MoveZ = frame.MoveZ;
+                        p.Yaw = frame.Yaw;
+                        p.Pitch = frame.Pitch;
+                        p.Buttons = frame.Buttons;
+                        p.Crouch = (frame.Buttons & Protocol.BtnCrouch) != 0;
+                        p.LastInputSeq = frame.Seq;
+                        p.LastInputTime = now;
                     }
-                    else
+
+                    // The body advances on the client's fixed step, not on packet
+                    // arrival: a tick with three frames and a tick with none both
+                    // simulate exactly the wall-clock time that passed, so the
+                    // server never runs ahead of or behind the client. Controls
+                    // are the latest accepted ones; the dt inside a frame is only
+                    // telemetry now.
+                    p.MoveAcc += dt;
+                    int steps = 0;
+                    while (p.MoveAcc >= MoveConfig.FixedStep && steps < 5)
                     {
-                        ApplyMovement(p, now, dt);
+                        ApplyMovement(p, now, MoveConfig.FixedStep);
+                        p.MoveAcc -= MoveConfig.FixedStep;
+                        steps++;
                     }
+                    if (p.MoveAcc > MoveConfig.FixedStep) p.MoveAcc = MoveConfig.FixedStep;
                 }
                 else if (!p.PosDriven)
                 {
@@ -419,11 +460,15 @@ public sealed class Room
                     ApplyMovement(p, now, dt);
                 }
 
+                // Where this body is right now: lag compensation rewinds shots
+                // to the sample that matches what the shooter's screen showed.
+                p.History.Record(now, p.Position, p.Grounded);
+
                 int slot = SlotOf(p);
                 // Crosshair cools down on server time, so a client that never
                 // draws or never fires cannot keep a laser-accurate spread.
-                DecayAccuracy(p, dt);
-                if ((p.Buttons & Protocol.BtnFire) != 0) TryFire(p, now);
+                DecayAccuracy(p, dt, WeaponFor(p, slot));
+                if ((p.Buttons & Protocol.BtnFire) != 0) _pendingFire.Add(p);
                 if ((p.Buttons & Protocol.BtnReload) != 0) StartReload(p, now);
 
                 // Only the slot the player is holding can finish a reload:
@@ -442,6 +487,20 @@ public sealed class Room
                     SendCorrection(p, DeliveryMethod.Unreliable);
                 }
             }
+        }
+
+        if (_pendingFire.Count > 0)
+        {
+            // Every body is at its tick position and in the history now, so a
+            // shot is resolved against one consistent world.
+            foreach (Player shooter in _pendingFire)
+            {
+                // A trigger held through a reload does not spend the round the
+                // reload just put in: the client fires on its next frame.
+                if (shooter.ReloadDoneTick == TickCount) continue;
+                TryFire(shooter, now);
+            }
+            _pendingFire.Clear();
         }
 
         if (now >= _nextPlayersAt)
@@ -550,6 +609,7 @@ public sealed class Room
         if (!ReferenceEquals(next, Map))
         {
             Map = next;
+            _world = new ServerCollisionWorld(Map);
             Console.WriteLine($"[room {Id}] map changed to {Map.Category}/{Map.Name}");
         }
 
@@ -655,6 +715,8 @@ public sealed class Room
         p.MoveX = 0f;
         p.MoveZ = 0f;
         p.PosDriven = false;
+        p.Motor = MoveState.Create(p.Position);
+        p.MoveAcc = 0f;
 
         if (Mode == GameMode.Zombie && p.Zombie)
         {
@@ -703,6 +765,8 @@ public sealed class Room
                 Console.WriteLine($"[spawn] fallback {p.Name}#{p.Id} at ({pos.X:F1},{pos.Y:F1},{pos.Z:F1})");
         }
         p.Position = pos;
+        p.Motor = MoveState.Create(pos);
+        p.MoveAcc = 0f;
         p.Yaw = spawnYaw;
         p.Pitch = 0f;
         p.LastPosTime = now;
@@ -818,93 +882,60 @@ public sealed class Room
 
     private void ApplyMovement(Player p, float now, float dt)
     {
-        Vector3 wish = new(p.MoveX, 0f, p.MoveZ);
-        float len = wish.Length();
-        if (len > 1f) wish /= len;
-        if (p.MoveZ < 0f) wish *= 0.65f;
-
-        float speed = p.Zombie ? 5.9f : 5.3f;
-        if (p.Crouch) speed *= 0.55f;
-
-        float yaw = p.Yaw * MathF.PI / 180f;
-        Vector3 forward = new(MathF.Sin(yaw), 0f, MathF.Cos(yaw));
-        Vector3 right = new(MathF.Cos(yaw), 0f, -MathF.Sin(yaw));
-
-        bool climbing = IsClimbVolume(p.Position);
-        if (climbing)
+        MoveInput input = new()
         {
-            // ClimbSystem is a free-fly volume: gravity is off and movement
-            // follows the camera, including its pitch. Fly slower than a run.
-            float pitchRad = p.Pitch * MathF.PI / 180f;
-            float cp = MathF.Cos(pitchRad);
-            Vector3 fly = new(MathF.Sin(yaw) * cp, -MathF.Sin(pitchRad), MathF.Cos(yaw) * cp);
-            Vector3 target = (fly * wish.Z + right * wish.X) * (speed * 0.42f);
-            float kf = 1f - MathF.Exp(-5f * dt);
-            p.Velocity = Vector3.Lerp(p.Velocity, target, kf);
-            p.Grounded = false;
-            Collision.Move(Map, ref p.Position, ref p.Velocity, dt, p.Cache, out _);
-        }
-        else
+            MoveX = p.MoveX,
+            MoveZ = p.MoveZ,
+            Buttons = MoveButtonsOf(p.Buttons),
+            Yaw = p.Yaw,
+            Pitch = p.Pitch,
+            Dt = dt,
+        };
+
+        // The client runs this exact motor in FixedUpdate (shared/MoveSim.cs).
+        // Zombies use PlayerSpeed 0.2 and carry no weapon mass (NetClient.cs:1032).
+        MoveConfig cfg = MoveConfig.CreateDefault();
+        if (p.Zombie) cfg.PlayerSpeed = 0.2f;
+        float mass = p.Zombie ? 0f : WeaponFor(p, SlotOf(p)).Mass;
+
+        p.Motor.Position = p.Position;
+        MoveSim.Step(ref p.Motor, in input, in cfg, mass, IsClimbVolume(p.Position), _world);
+        p.Position = p.Motor.Position;
+        p.Grounded = p.Motor.Grounded;
+
+        // Throttle is in Delta units (60 Hz), so multiplying by FPS gives the
+        // speed the client shows. Snapshots and the anti-cheat ceiling use it.
+        p.Velocity = (p.Motor.Throttle + new Vector3(0f, p.Motor.FallSpeed, 0f)) * MoveConfig.Fps;
+
+        // The motor's own terminal speed is ~7.1 m/s (zombie). Anything above
+        // that can only come from a forged wish vector, so it is clamped here
+        // instead of being trusted downstream.
+        const float MaxHorizontal = 9f;
+        float horizontal = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Z * p.Velocity.Z);
+        if (horizontal > MaxHorizontal)
         {
-            Vector3 target = (forward * wish.Z + right * wish.X) * speed;
-
-            // Match the client controller: about 0.13s response on ground, 0.35s in air.
-            float accel = p.Grounded ? 7.8f : 2.9f;
-            float k = 1f - MathF.Exp(-accel * dt);
-            p.Velocity.X += (target.X - p.Velocity.X) * k;
-            p.Velocity.Z += (target.Z - p.Velocity.Z) * k;
-
-            if ((p.Buttons & Protocol.BtnJump) != 0 && p.Grounded)
-            {
-                // Match the client's jump: ~1.45 m peak, ~0.76 s air time.
-                p.Velocity.Y = 7.6f;
-                p.Grounded = false;
-            }
-
-            p.Velocity.Y -= 20f * dt;
-            if (p.Velocity.Y < -50f) p.Velocity.Y = -50f;
-
-            Collision.Move(Map, ref p.Position, ref p.Velocity, dt, p.Cache, out bool grounded);
-            p.Grounded = grounded;
+            float scale = MaxHorizontal / horizontal;
+            p.Velocity.X *= scale;
+            p.Velocity.Z *= scale;
+            p.Motor.Throttle.X *= scale;
+            p.Motor.Throttle.Z *= scale;
         }
 
-        // Client controllers have a step offset; the server simulation needs one too,
-        // otherwise bots cannot use stairs and get stuck on every small ledge.
-        if (p.Grounded)
-        {
-            float stepSpeed = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Z * p.Velocity.Z);
-            if (stepSpeed > 1.0f)
-            {
-                Vector3 dir = new(p.Velocity.X / stepSpeed, 0f, p.Velocity.Z / stepSpeed);
-                Vector3 stepPos = p.Position + dir * 0.28f + new Vector3(0f, Collision.MaxStep + 0.09f, 0f);
-                if (Collision.TryFit(Map, ref stepPos, p.Cache, 0.08f) &&
-                    Map.TryGroundHeight(stepPos, 0.10f, 0.55f, out float stepGround) &&
-                    stepGround > p.Position.Y + 0.06f &&
-                    stepGround <= p.Position.Y + 0.46f)
-                {
-                    stepPos.Y = stepGround + 0.02f;
-                    p.Position = stepPos;
-                    p.Grounded = true;
-                }
-            }
-        }
-
-        // Server-driven players (bots) need the same depenetration that client
-        // position validation applies to real players, otherwise a bad spawn or
-        // a collision glitch leaves them stuck inside geometry forever.
+        // A bad spawn or a hole in the map can leave the capsule inside geometry,
+        // and a controller cannot walk out of a wall on its own: push it out.
         Vector3 fixedPos = p.Position;
         Vector3 fixedVelocity = Vector3.Zero;
-        Collision.Resolve(Map, ref fixedPos, ref fixedVelocity, p.Cache);
+        Collision.Resolve(Map, ref fixedPos, ref fixedVelocity, p.Cache, cfg.Radius, cfg.Height);
         if ((fixedPos - p.Position).LengthSquared() > 1e-6f)
         {
             p.Position = fixedPos;
+            p.Motor.Position = fixedPos;
             if (Verbose && now - p.LastPosLog > 0.5f)
             {
                 p.LastPosLog = now;
                 Console.WriteLine($"[pos] depenetrate {p.Name}#{p.Id} -> ({fixedPos.X:F2},{fixedPos.Y:F2},{fixedPos.Z:F2})");
             }
         }
-        p.Grounded = p.Grounded || Collision.CheckGround(Map, p.Position);
 
         if (!float.IsFinite(p.Position.X) || !float.IsFinite(p.Position.Y) || !float.IsFinite(p.Position.Z) ||
             !float.IsFinite(p.Velocity.X) || !float.IsFinite(p.Velocity.Y) || !float.IsFinite(p.Velocity.Z))
@@ -913,18 +944,10 @@ public sealed class Room
             float safeYaw;
             if (TryFindSpawn(p.Team, p.Cache, out safe, out safeYaw, p)) p.Position = safe;
             else p.Position = new Vector3(0f, Map.Max.Y, 0f);
+            p.Motor = MoveState.Create(p.Position);
             p.Velocity = Vector3.Zero;
             p.Grounded = false;
             if (Verbose) Console.WriteLine($"[pos] nan reset {p.Name}#{p.Id}");
-        }
-
-        float horizontal = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Z * p.Velocity.Z);
-        float maxSpeed = (p.Zombie ? 5.9f : 5.3f) * 1.35f;
-        if (horizontal > maxSpeed)
-        {
-            float scale = maxSpeed / horizontal;
-            p.Velocity.X *= scale;
-            p.Velocity.Z *= scale;
         }
 
         if (p.Position.Y < Map.Min.Y - 60f || p.Position.Y > Map.Max.Y + 200f)
@@ -945,16 +968,16 @@ public sealed class Room
             if (p.StuckChecks >= 3)
             {
                 p.StuckChecks = 0;
-                // Pressing against a wall, railing or prop is normal
-                // movement, not a death sentence. Only a capsule that is
-                // actually embedded in geometry needs help: push it to the
-                // nearest free spot without killing the player.
+                // Pressing against a wall, railing or prop is normal movement,
+                // not a death sentence. Only a capsule that is actually embedded
+                // in geometry needs help: push it to the nearest free spot.
                 Vector3 probe = p.Position;
                 Vector3 probeVelocity = Vector3.Zero;
-                Collision.Resolve(Map, ref probe, ref probeVelocity, p.Cache);
+                Collision.Resolve(Map, ref probe, ref probeVelocity, p.Cache, cfg.Radius, cfg.Height);
                 if ((probe - p.Position).LengthSquared() > 0.0025f)
                 {
                     p.Position = probe;
+                    p.Motor = MoveState.Create(probe);
                     p.Velocity = probeVelocity;
                     p.Grounded = false;
                     if (Verbose)
@@ -966,6 +989,15 @@ public sealed class Room
         if (now >= p.NextTeleportAt) TryTriggerTeleport(p, now);
     }
 
+    /// <summary>The wire bits (Protocol) mapped to the shared motor's buttons.</summary>
+    private static MoveButtons MoveButtonsOf(byte buttons)
+    {
+        MoveButtons result = MoveButtons.None;
+        if ((buttons & Protocol.BtnJump) != 0) result |= MoveButtons.Jump;
+        if ((buttons & Protocol.BtnFire) != 0) result |= MoveButtons.Fire;
+        if ((buttons & Protocol.BtnReload) != 0) result |= MoveButtons.Reload;
+        return result;
+    }
     private bool IsClimbVolume(Vector3 position)
     {
         foreach (ClimbVolume volume in Map.Climbs)
@@ -1012,6 +1044,8 @@ public sealed class Room
         p.Position = trigger.To;
         p.Velocity = Vector3.Zero;
         p.Grounded = false;
+        p.Motor = MoveState.Create(trigger.To);
+        p.MoveAcc = 0f;
         if (MathF.Abs(trigger.Yaw) > 0.01f) p.Yaw = trigger.Yaw;
         p.LastPosTime = now;
         p.NextTeleportAt = now + 1.5f;
@@ -1032,6 +1066,20 @@ public sealed class Room
     {
         float half = MathF.Max(0f, accuracy);
         return new Vector2(half / 1600f, half / 960f);
+    }
+
+    /// <summary>
+    /// Largest angle a resting shot of this weapon can leave the crosshair
+    /// centre by, in degrees. This is the cone the player actually sees
+    /// (UICrosshair offsets 1600x960 over a 60 degree 16:9 camera), so it is
+    /// also the cone bots must obey and the bound a shot is validated against.
+    /// </summary>
+    public static float MaxSpreadDegrees(WeaponInfo weapon)
+    {
+        Vector2 spread = CrosshairSpread(RestAccuracy(weapon));
+        float horizontal = MathF.Atan(spread.X * HorizontalPerViewport) * (180f / MathF.PI);
+        float vertical = MathF.Atan(spread.Y * VerticalPerViewport) * (180f / MathF.PI);
+        return MathF.Max(horizontal, vertical);
     }
 
     /// <summary>One random pellet offset applied to yaw/pitch, in degrees.</summary>
@@ -1064,18 +1112,31 @@ public sealed class Room
     /// to 5 over Duration = 1 s. Approximated as a linear slide over a second;
     /// it never goes below 5, matching the client tween end value.
     /// </summary>
-    public static void DecayAccuracy(Player p, float dt)
+    public static void DecayAccuracy(Player p, float dt, WeaponInfo weapon)
     {
         if (dt <= 0f) return;
-        if (p.Accuracy <= AccuracyFloor)
+        float rest = RestAccuracy(weapon);
+        if (p.Accuracy <= rest)
         {
-            p.Accuracy = AccuracyFloor;
+            p.Accuracy = rest;
             return;
         }
-        // Linear, not exponential: the client tween goes from the value at the
-        // last shot down to 5 over exactly Duration seconds.
-        float step = (p.AccuracyFrom - AccuracyFloor) * (dt / AccuracyDecaySeconds);
-        p.Accuracy = MathF.Max(AccuracyFloor, p.Accuracy - step);
+        // Linear, not exponential: the client tween slides from the value at
+        // the last shot down to the drawn weapon's own resting value.
+        float step = (p.AccuracyFrom - rest) * (dt / AccuracyDecaySeconds);
+        p.Accuracy = MathF.Max(rest, p.Accuracy - step);
+    }
+
+    /// <summary>
+    /// Where the crosshair comes to rest for this weapon. The client's
+    /// UICrosshair.Start tweens to a fixed 5, but SetAccuracy (called when the
+    /// gun is drawn) retargets that tween to Accuracy * 1.5, so a resting AWP
+    /// sits at 60 and a resting AK at 5. Using one flat floor for every weapon
+    /// made the server fire far tighter than the crosshair the player sees.
+    /// </summary>
+    public static float RestAccuracy(WeaponInfo weapon)
+    {
+        return MathF.Max(AccuracyFloor, weapon.Accuracy * AccuracyScale);
     }
 
     /// <summary>
@@ -1143,12 +1204,18 @@ public sealed class Room
 
         Vector3 eye = p.Position + new Vector3(0f, Collision.EyeHeight, 0f);
 
+        // The client draws other players a render delay plus one network
+        // trip behind this tick, so the body under the crosshair is the body
+        // from that moment, not the live one. Rewinding the targets to it is
+        // what makes a shot at a running enemy connect.
+        float shotTime = now - RewindSeconds(p);
+
         List<(int Id, Vector3 Feet, float Radius, float Height)> candidates = new();
         foreach (Player other in Players.Values)
         {
             if (other.Id == p.Id || !other.Alive) continue;
             if (IsFriendly(p, other)) continue;
-            candidates.Add((other.Id, other.Position, Collision.Radius, Collision.Height));
+            candidates.Add((other.Id, other.History.At(shotTime, other.Position), Collision.Radius, Collision.Height));
         }
 
         // FireBullets > 1 are the shotguns: every pellet is its own ray, its
@@ -1177,7 +1244,10 @@ public sealed class Room
 
             if (playerHit && Players.TryGetValue(hitId, out Player? target))
             {
-                int zone = ZoneOf(hitPoint, target.Position);
+                // Zone comes from the rewound feet: the body that was hit is
+                // the one on the shooter's screen, not where it is now.
+                Vector3 targetFeet = target.History.At(shotTime, target.Position);
+                int zone = ZoneOf(hitPoint, targetFeet);
                 int damage = ZoneDamage(weapon, zone);
                 Damage(target, p, damage, zone == ZoneFace, hitPoint, now);
                 anyHit = true;
@@ -1205,6 +1275,23 @@ public sealed class Room
         w.Put((ushort)Math.Clamp(p.WeaponId, 0, 65535));
         w.Put((ushort)Math.Clamp(p.WeaponSkinId, 0, 65535));
         Broadcast(w.CopyData(), DeliveryMethod.ReliableOrdered);
+    }
+
+    /// <summary>
+    /// How far back a shot is resolved for this player: the client's render
+    /// delay for remote bodies plus one network trip (the fire button travels
+    /// up, the target's position travelled down). Bots read the live state,
+    /// so they rewind nothing.
+    /// </summary>
+    public float RewindFor(Player p) => RewindSeconds(p);
+
+    private float RewindSeconds(Player p)
+    {
+        if (p.RewindOverrideSeconds >= 0f) return Math.Clamp(p.RewindOverrideSeconds, 0f, MaxRewind);
+        if (p.IsBot || p.Peer == null) return 0f;
+        int ping = p.Peer.Ping;
+        float trip = ping > 0 ? ping / 1000f : 0f;
+        return Math.Clamp(trip + ClientRenderDelay, 0f, MaxRewind);
     }
 
     private bool IsFriendly(Player a, Player b)
@@ -1361,6 +1448,7 @@ public sealed class Room
     private void FinishReload(Player p, int slot)
     {
         p.ReloadEnd[slot] = 0f;
+        p.ReloadDoneTick = TickCount;
         WeaponInfo weapon = WeaponFor(p, slot);
         if (!weapon.UsesAmmo) return;
         int need = weapon.Mag - p.Mag[slot];
